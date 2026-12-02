@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    name: Compilar para simulador
+    name: Generar IPA sin firmar
     runs-on: xcode-27
     steps:
       - name: Descargar código
@@ -21,12 +21,28 @@ jobs:
       - name: Generar proyecto Xcode
         run: xcodegen generate
 
-      - name: Compilar sin firma
+      - name: Compilar para iPhone sin firma
         run: >-
           xcodebuild
           -project OBDCoche.xcodeproj
           -scheme OBDCoche
-          -sdk iphonesimulator
-          -destination 'generic/platform=iOS Simulator'
+          -sdk iphoneos
+          -destination 'generic/platform=iOS'
+          -derivedDataPath build
           CODE_SIGNING_ALLOWED=NO
+          CODE_SIGNING_REQUIRED=NO
           build
+
+      - name: Empaquetar IPA para Sideloadly
+        run: |
+          mkdir -p ipa/Payload
+          cp -R build/Build/Products/Debug-iphoneos/OBDCoche.app ipa/Payload/
+          cd ipa
+          zip -qry ../OBD-Universal-unsigned.ipa Payload
+
+      - name: Publicar IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: OBD-Universal-unsigned-ipa
+          path: OBD-Universal-unsigned.ipa
+          if-no-files-found: error
