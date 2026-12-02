@@ -40,8 +40,6 @@ final class ELM327BluetoothManager: NSObject {
         central = CBCentralManager(delegate: self, queue: .main)
     }
 
-    deinit { pollTask?.cancel() }
-
     func scan() {
         guard central.state == .poweredOn else {
             state = .failed("Activa el Bluetooth del iPhone")
