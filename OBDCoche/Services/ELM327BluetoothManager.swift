@@ -2,6 +2,7 @@ import CoreBluetooth
 import Foundation
 import Observation
 
+@MainActor
 @Observable
 final class ELM327BluetoothManager: NSObject {
     enum ConnectionState: Equatable {
