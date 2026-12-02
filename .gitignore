@@ -1,0 +1,11 @@
+# Xcode
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+
+# XcodeGen
+OBDCoche.xcodeproj/
+
+# macOS
+.DS_Store
