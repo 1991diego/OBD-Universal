@@ -143,7 +143,7 @@ final class ELM327BluetoothManager: NSObject {
     }
 }
 
-extension ELM327BluetoothManager: CBCentralManagerDelegate {
+extension ELM327BluetoothManager: @MainActor CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         isBluetoothReady = central.state == .poweredOn
         if central.state != .poweredOn { state = .failed("Bluetooth no disponible") }
@@ -171,7 +171,7 @@ extension ELM327BluetoothManager: CBCentralManagerDelegate {
     }
 }
 
-extension ELM327BluetoothManager: CBPeripheralDelegate {
+extension ELM327BluetoothManager: @MainActor CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard error == nil else { state = .failed("No se encontraron servicios BLE"); return }
         peripheral.services?.forEach { peripheral.discoverCharacteristics(nil, for: $0) }
