@@ -28,6 +28,16 @@ import Foundation
         again.identify(v)
         precondition(again.cars.count == 2 && again.current?.id == first.id && again.current?.hidden == "rpm" && again.current?.history.count == 1)
         precondition(!again.save(Car(vin: v)))
-        print("Garage tests passed")
+        var sample = Car(vin: v, model: "Mi modelo")
+        let fixture = try JSONSerialization.data(withJSONObject: ["Results": [["VIN":v,"Model":"X","EngineModel":"Motor A","DisplacementL":"2.0","EngineKW":"110","FuelTypePrimary":"Gasoline","TransmissionStyle":"Automatic","ModelYear":"2021","ErrorCode":"0"]]])
+        let filled = try VINDecoder.fill(&sample, from: fixture)
+        precondition(filled && sample.model == "Mi modelo" && sample.engineCode == "Motor A")
+        precondition(sample.displacement == "2000" && sample.power == "150" && sample.year == "2021" && sample.fuel == "Gasolina" && sample.transmission == "Automática")
+        var other = Car(vin: "VSS12345678901234")
+        let mismatch = try VINDecoder.fill(&other, from: fixture)
+        precondition(!mismatch && other.decodedVIN == nil)
+        let bad = try VINDecoder.fill(&other, from: JSONSerialization.data(withJSONObject: ["Results":[["VIN":other.vin, "ErrorCode":"5","Model":"Incorrecto"]]]))
+        precondition(!bad && other.model.isEmpty)
+        print("Garage tests passed including VIN enrichment")
     }
 }
