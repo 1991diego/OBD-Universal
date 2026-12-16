@@ -75,6 +75,24 @@ import Foundation
         precondition(DieselPID.turbo.decode("41700319").isEmpty)
         precondition(DieselPID.speed.decode("41740127100000") == ["Turbo · 100000 rpm"])
         precondition(DieselPID.geometry.decode("41710300FF000000").count == 2)
+        let soot = DDEReading.soot
+        precondition(soot.decode("612 F1 05 62 44 BE 03 E8 00>", car:1) == 1000)
+        precondition(soot.decode("612 F1 05 62 44 BD 03 E8 00>", car:1) == nil)
+        precondition(soot.decode("612F1046C1004D20000", car:2) == 1234)
+        precondition(soot.decode("612F1037F2C31", car:2) == nil)
+        precondition(soot.format(1234,car:2,dde:0) == "12.34 g")
+        precondition(DDEReading.ash.format(1000,car:1,dde:0) == "15.26 g")
+        let dist = DDEReading.distance
+        precondition(dist.decode("612F110076244BF0001\r612F121E24000000000>",car:1) == 123456)
+        precondition(dist.decode("612F110076244BF0001",car:1) == nil)
+        precondition(dist.format(1000,car:2,dde:6) == "128.000 km")
+        precondition(dist.format(123456,car:1,dde:0) == "123.456 km")
+        precondition(DDEReading.injector4.request(2,extended:false) == "12042C10177D")
+        precondition(DDEReading.injector1.format(32767,car:1,dde:8) == "+0.000 mg/carrera")
+        precondition(DDEReading.injector1.format(32767,car:1,dde:0) == "Bruto 7FFF")
+        for car in [1,2] {
+            precondition(Set(DDEReading.allCases.map { $0.id(car) }).count == 7)
+        }
         print("Garage tests passed including ELM and PID checks")
     }
 }
