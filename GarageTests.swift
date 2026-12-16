@@ -45,6 +45,16 @@ import Foundation
         precondition(ELMCheck.payload("410C0000>", pid: "010C") == [0,0])
         precondition(ELMCheck.payload("NO DATA>", pid: "010C") == nil)
         precondition(ELMCheck.payload("410D40>", pid: "010C") == nil)
+        precondition(OBDProfile(1,0).setup == "ATSPA6")
+        precondition(OBDProfile(2,0).setup == "ATSP0")
+        for car in 0...2 {
+            for n in 1...9 {
+                precondition(OBDProfile(car,n).setup == "ATSP" + String(n))
+                precondition(OBDProfile.detected("A" + String(n) + "\r>") == n)
+            }
+        }
+        precondition(OBDProfile.detected("?") == nil)
+        precondition(OBDProfile(2,0).order(["010D","0105","0104"]) == ["0105","010D","0104"])
         print("Garage tests passed including ELM and PID checks")
     }
 }
