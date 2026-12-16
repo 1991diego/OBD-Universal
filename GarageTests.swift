@@ -1,0 +1,33 @@
+import Foundation
+
+@main struct GarageTests {
+    static func main() throws {
+        let v = "WBA12345678901234"
+        let hex = v.utf8.map { String(format: "%02X", $0) }.joined()
+        precondition(OBDReply.vin("0902\rSEARCHING...\r014\r0: 49 02 01 57 42 41\r1: 31 32 33 34 35 36 37\r2: 38 39 30 31 32 33 34\r>") == v)
+        precondition(OBDReply.vin("490201" + hex + ">") == v)
+        precondition(OBDReply.vin("49020100000057\r49020242413132\r49020333343536\r49020437383930\r49020531323334") == v)
+        precondition(OBDReply.vin("490201" + hex + "\r490201" + String(hex.dropLast(2)) + "35") == nil)
+        precondition(OBDReply.vin("NO DATA>") == nil)
+        precondition(OBDReply.vin("4902015742") == nil)
+        precondition(OBDReply.supported("410000180001", base: 0) == [12,13,32])
+        precondition(OBDReply.faults("43 02 01 33 C1 23>") == ["P0133", "U0123"])
+        precondition(OBDReply.faults("4300") == [])
+        precondition(OBDReply.faults("NO DATA") == nil)
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let g = Garage(file: file)
+        g.identify(v)
+        guard var first = g.current else { fatalError("VIN missing") }
+        first.hidden = "rpm"
+        first.history = [ScanRecord(codes: ["P0133"])]
+        precondition(g.save(first))
+        g.identify("VSS12345678901234")
+        precondition(g.current?.hidden == "" && g.cars.count == 2)
+        let again = Garage(file: file)
+        again.identify(v)
+        precondition(again.cars.count == 2 && again.current?.id == first.id && again.current?.hidden == "rpm" && again.current?.history.count == 1)
+        precondition(!again.save(Car(vin: v)))
+        print("Garage tests passed")
+    }
+}
