@@ -105,6 +105,23 @@ final class ELM327BluetoothManager: NSObject {
         enqueue(["ATCAF0","ATH1","ATSH6F1","ATCRA612"] + ids + restoreBMW)
     }
 
+    private(set) var dieselLive = false
+    private(set) var dieselValues: [DieselPID:[String]] = [:]
+    private(set) var dieselTime: [DieselPID:Date] = [:]
+    func setDiesel(_ on: Bool) {
+        dieselLive = on && state == .connected && !waitingVIN && !testingBMW
+        dieselValues.removeAll()
+        dieselTime.removeAll()
+        guard !waitingVIN, !testingBMW else { return }
+        commandQueue.removeAll { $0.hasPrefix("01") && !["0160","0180","01A0"].contains($0) }
+        if dieselLive { enqueue(dieselQueries) }
+    }
+    private var dieselQueries: [String] {
+        let extra = DieselPID.allCases.filter { discovery.contains($0.number) }.map(\.rawValue)
+        let basic = [OBDCommand.engineRPM,.intakePressure,.baro,.rail].filter { canRead($0) }.map(\.rawValue)
+        return extra + basic
+    }
+
     func readCodes() {
         guard !testingBMW else { return }
         guard state == .connected, let id = garage.active, scanOwner == nil else { return }
@@ -165,6 +182,9 @@ final class ELM327BluetoothManager: NSObject {
         waitingVIN = false
         misses = 0
         garage.active = nil
+        dieselLive = false
+        dieselValues.removeAll()
+        dieselTime.removeAll()
         checked.removeAll()
         discovery.removeAll()
         diagnostic = ""
@@ -295,6 +315,13 @@ final class ELM327BluetoothManager: NSObject {
             fail("El ELM327 dejó de responder durante el inicio.")
             return
         }
+        if let pid = DieselPID(rawValue: command) {
+            if dieselLive {
+                dieselValues[pid] = pid.decode(response)
+                dieselTime[pid] = Date()
+            }
+            return
+        }
         let live = OBDCommand(rawValue: command)
         var metric: LiveMetric?
         if let live, let bytes = ELMCheck.payload(response, pid: command) {
@@ -316,7 +343,7 @@ final class ELM327BluetoothManager: NSObject {
             }
         }
         switch command {
-        case "0100", "0120", "0140":
+        case "0100", "0120", "0140", "0160", "0180", "01A0":
             guard let base = Int(command.suffix(2), radix: 16),
                   let supported = OBDReply.supported(response, base: base) else {
                 if command == "0100" && state == .configuring {
@@ -328,6 +355,16 @@ final class ELM327BluetoothManager: NSObject {
                 state = .connected
                 note("Centralita confirmada · 0100")
                 startPolling()
+            }
+            if base >= 96 {
+                discovery.formUnion(supported)
+                if base < 160 && supported.contains(base+32) {
+                    commandQueue.insert(base == 96 ? "0180" : "01A0", at: 0)
+                }
+                return
+            }
+            if base == 64 && profile.car != 0 && supported.contains(96) {
+                commandQueue.insert("0160", at: 0)
             }
             checked.insert(base)
             discovery.formUnion(supported)
@@ -365,7 +402,7 @@ final class ELM327BluetoothManager: NSObject {
                         self.canRead(command) && (self.selected.contains(command.metricID) ||
                         (self.selected.contains("boost") && (command == .baro || command == .intakePressure)))
                     }
-                    self.enqueue(self.profile.order(queries.map(\.rawValue)))
+                    self.enqueue(self.dieselLive ? self.dieselQueries : self.profile.order(queries.map(\.rawValue)))
                 }
                 try? await Task.sleep(for: .seconds(max(1, self.interval)))
             }

@@ -185,3 +185,84 @@ enum BMWProbe {
         return nil
     }
 }
+
+// SAE J1979 Mode 01. Require complete payloads and check each support mask.
+enum DieselPID: String, CaseIterable {
+    case turbo = "0170", geometry = "0171", speed = "0174", regen = "018B", pressure = "017A", temp = "017C"
+    case rail = "016D", fuel = "01A2", timing = "015D", balance = "0192"
+    var number: Int { Int(rawValue.suffix(2), radix: 16)! }
+    var title: String {
+        switch self {
+        case .geometry: return "Geometría variable"
+        case .speed: return "Velocidad del turbo"
+        case .turbo: return "Turbo · presión absoluta"
+        case .regen: return "Regeneración del DPF"
+        case .pressure: return "DPF · presión"
+        case .temp: return "DPF · temperatura"
+        case .rail: return "Inyección · presión del rail"
+        case .fuel: return "Inyección · cantidad"
+        case .timing: return "Inyección · ángulo"
+        case .balance: return "Control de inyección"
+        }
+    }
+    func decode(_ raw: String) -> [String] {
+        let size: Int
+        switch self {
+        case .geometry: size = 6
+        case .speed: size = 5
+        case .turbo: size = 10
+        case .regen, .pressure: size = 7
+        case .temp: size = 9
+        case .rail: size = 11
+        default: size = 2
+        }
+        for row in OBDReply.lines(raw) where row.count == size+2 && row[0] == 65 && Int(row[1]) == number {
+            let b = row.dropFirst(2).map { Int($0) }
+            func word(_ i: Int) -> Int { b[i]*256 + b[i+1] }
+            var lines: [String] = []
+            func add(_ mask: Int, _ label: String, _ value: Double, _ unit: String) {
+                if mask == 0 || b[0] & mask != 0 {
+                    lines.append(label + " · " + String(format: "%.2f", value) + " " + unit)
+                }
+            }
+            switch self {
+            case .geometry:
+                add(1,"Solicitada",Double(b[1])*100/255,"%")
+                add(2,"Medida",Double(b[2])*100/255,"%")
+            case .speed:
+                if b[0] & 1 != 0 { lines.append("Turbo · \(word(1)*10) rpm") }
+            case .turbo:
+                add(1,"Solicitada",Double(word(1))/3200,"bar")
+                add(2,"Medida",Double(word(3))/3200,"bar")
+            case .regen:
+                if b[0] & 1 != 0 {
+                    var status = b[1] & 1 == 0 ? "Sin regeneración" : "En curso"
+                    if b[1] & 1 != 0 && b[0] & 2 != 0 { status += b[1] & 2 == 0 ? " · pasiva" : " · activa" }
+                    lines.append(status)
+                }
+                add(16,"Activación normalizada",Double(b[2])*100/255,"%")
+                if b[0] & 32 != 0 { lines.append("Intervalo medio · \(word(3)) min") }
+                if b[0] & 64 != 0 { lines.append("Distancia media · \(word(5)) km") }
+            case .pressure:
+                add(1,"Diferencial",Double(Int16(truncatingIfNeeded: word(1)))/10,"mbar")
+                add(2,"Entrada",Double(word(3))/10,"mbar")
+                add(4,"Salida",Double(word(5))/10,"mbar")
+            case .temp:
+                add(1,"Entrada",Double(word(1))/10-40,"°C")
+                add(2,"Salida",Double(word(3))/10-40,"°C")
+            case .rail:
+                add(1,"Solicitada",Double(word(1))/10,"bar")
+                add(2,"Medida",Double(word(3))/10,"bar")
+                add(4,"Combustible",Double(b[5])-40,"°C")
+            case .fuel: add(0,"Por cilindro",Double(word(0))/32,"mg/carrera")
+            case .timing: add(0,"Respecto al PMS",Double(word(0))/128-210,"°")
+            case .balance:
+                for (bit,name) in [(2,"Cantidad"),(4,"Ángulo"),(8,"Equilibrado al ralentí")] where b[0] & bit != 0 {
+                    lines.append(name + (b[1] & bit != 0 ? " · lazo cerrado" : " · sin lazo cerrado"))
+                }
+            }
+            if !lines.isEmpty { return lines }
+        }
+        return []
+    }
+}
