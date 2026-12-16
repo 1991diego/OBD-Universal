@@ -61,20 +61,20 @@ struct DashboardView: View {
                 VStack(spacing: 16) {
                     if expanded {
                         HStack {
-                            Text(settings.isDemoMode ? "DEMO · Datos simulados" : bluetooth.state.title).font(.caption.bold())
+                            Text(settings.isDemoMode ? "DEMO · Datos simulados" : bluetooth.title).font(.caption.bold())
                             Spacer()
                             Button("Salir de pantalla completa", systemImage: "arrow.down.right.and.arrow.up.left") { expanded = false }
                                 .labelStyle(.iconOnly).frame(width: 44, height: 44)
                         }
                     } else {
-                    Text(settings.isDemoMode ? "DEMO · Datos simulados" : bluetooth.state.title)
+                    Text(settings.isDemoMode ? "DEMO · Datos simulados" : bluetooth.title)
                         .font(.headline).foregroundStyle(settings.isDemoMode ? Color.orange : Color.primary)
                     HStack {
                         Button(settings.isDemoMode ? "Salir de demo" : "Probar demo") {
                             settings.isDemoMode.toggle()
                         }.buttonStyle(.borderedProminent)
                         if !settings.isDemoMode {
-                            Button(bluetooth.state == .idle ? "Conectar" : "Desconectar") {
+                            Button(bluetooth.canConnect ? "Conectar" : "Desconectar") {
                                 switch bluetooth.state {
                                 case .idle, .failed: bluetooth.disconnect(); devices = true
                                 default: bluetooth.disconnect()
@@ -107,7 +107,7 @@ struct DashboardView: View {
             }
             .modifier(AutomaticVIN(manager: bluetooth, demo: settings.isDemoMode))
             .sheet(isPresented: $devices) { AdapterPicker(manager: bluetooth) }
-            .sheet(isPresented: $options) { ChannelPicker(settings: settings, hidden: selection, refresh: refresh, allowed: settings.isDemoMode || bluetooth.state != .connected ? nil : bluetooth.available) }
+            .sheet(isPresented: $options) { ChannelPicker(manager: bluetooth, settings: settings, hidden: selection, refresh: refresh, allowed: settings.isDemoMode || bluetooth.state != .connected ? nil : bluetooth.available) }
             .sheet(isPresented: $showGarage) { GarageScreen(manager: bluetooth) }
             .onChange(of: channels, initial: true) { _, _ in bluetooth.selected = Set(channels.map(\.id)) }
             .onChange(of: refresh.wrappedValue, initial: true) { _, v in bluetooth.interval = v }
@@ -125,6 +125,7 @@ struct DashboardView: View {
 }
 
 private struct ChannelPicker: View {
+    let manager: ELM327BluetoothManager
     @Environment(\.dismiss) private var dismiss
     @Bindable var settings: AppSettings
     @Binding var hidden: String
@@ -136,6 +137,15 @@ private struct ChannelPicker: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("OBD Universal") {
+                    LabeledContent("Versión", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")
+                    LabeledContent("Compilación", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—")
+                    DisclosureGroup("Diagnóstico de conexión") {
+                        Text(manager.title)
+                        Text(manager.log.isEmpty ? "Sin intentos en esta sesión" : manager.log.joined(separator: "\n"))
+                            .font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
                 Section("Pantalla") {
                     Picker("Orientación", selection: $mode) {
                         Text("Automática").tag("auto")

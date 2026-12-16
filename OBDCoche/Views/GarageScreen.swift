@@ -10,7 +10,8 @@ struct GarageBanner: View {
                 Label(manager.garage.current?.title ?? "Mi garaje", systemImage: "car.2.fill")
             }.buttonStyle(.bordered)
             if manager.state == .connected {
-                if manager.garage.current == nil {
+                if manager.waitingVIN { Text("Identificando vehículo…").font(.caption) }
+                else if manager.garage.current == nil {
                     Text("Sin VIN válido. Elige o añade un coche en Mi garaje.").font(.caption)
                 } else {
                     Button("Leer averías") { manager.readCodes() }
@@ -54,7 +55,7 @@ struct GarageScreen: View {
                             }
                         }
                         if manager.garage.active == car.id { Text("Vehículo conectado").foregroundStyle(.green) }
-                        else if manager.state == .connected && manager.garage.active == nil {
+                        else if manager.state == .connected && !manager.waitingVIN && manager.garage.active == nil {
                             Button("Usar en esta conexión") { manager.choose(car); dismiss() }
                         }
                     }
