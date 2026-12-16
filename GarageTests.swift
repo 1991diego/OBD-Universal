@@ -93,6 +93,25 @@ import Foundation
         for car in [1,2] {
             precondition(Set(DDEReading.allCases.map { $0.id(car) }).count == 7)
         }
+        let uds = "612 F1 06 62 F1 50 0F 1F E8>"
+        guard let found = BMWIdentity.parse(uds,kwp:false) else { fatalError("DDE 8") }
+        precondition(found.scale == 8)
+        precondition(BMWIdentity.parse("612F10662F1500F1F90",kwp:false)?.scale == 7)
+        precondition(BMWIdentity.parse("612F10662F1500F1FF4",kwp:false)?.scale == 0)
+        precondition(BMWIdentity.parse("612F10662F150FFFFFF",kwp:false) == nil)
+        precondition(BMWIdentity.parse("618F10662F1500F1FE8",kwp:false) == nil)
+        let kwp = "612F1103C5A80000007\r612F121803373000400\r612F122214C50200702" +
+            (0x23...0x2A).map { String(format:"\r612F1%02X000000000000",$0) }.joined()
+        precondition(BMWIdentity.parse(kwp,kwp:true)?.scale == 6)
+        precondition(BMWIdentity.parse(String(kwp.dropLast(20)),kwp:true) == nil)
+        let saved = Garage(file:file)
+        saved.identify(v)
+        precondition(saved.rememberDDE(found,vin:v))
+        saved.identify("VSS12345678901234")
+        precondition(!saved.rememberDDE(found,vin:v))
+        let reload = Garage(file:file)
+        precondition(reload.cars.first { $0.vin == v }?.dde?.scale == 8)
+        precondition(reload.cars.first { $0.vin == "VSS12345678901234" }?.dde == nil)
         print("Garage tests passed including ELM and PID checks")
     }
 }
