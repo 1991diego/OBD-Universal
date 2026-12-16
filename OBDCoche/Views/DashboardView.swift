@@ -37,10 +37,36 @@ struct DashboardView: View {
         return LiveMetric.channels.filter { !muted.contains($0.id) && (settings.isDemoMode || bluetooth.state != .connected || bluetooth.available.contains($0.id)) }
     }
 
+    @Environment(\.verticalSizeClass) private var vertical
+    @State private var expanded = false
+    private var wide: Bool { vertical == .compact }
+    private var instruments: some View {
+                    let data = settings.isDemoMode ? LiveMetric.simulation(elapsed) : bluetooth.metrics
+                    return LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: wide ? 4 : 2), spacing: 12) {
+                        ForEach(channels) { item in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(item.title).font(.subheadline).lineLimit(2).frame(minHeight: wide ? 32 : 40, alignment: .topLeading)
+                                Text(data[item.id]?.value.formatted(.number.precision(.fractionLength(item.unit == "bar" ? 2 : ["rpm", "km/h", "s", "%"].contains(item.unit) ? 0 : 1))) ?? "—")
+                                    .font(.system(size: wide || expanded ? 38 : 28, weight: .bold, design: .rounded)).monospacedDigit().minimumScaleFactor(0.6).lineLimit(1)
+                                Text(item.unit).font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(wide ? 10 : 16)
+                                .background(.background, in: RoundedRectangle(cornerRadius: 16))
+                        }
+                    }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    if expanded {
+                        HStack {
+                            Text(settings.isDemoMode ? "DEMO · Datos simulados" : bluetooth.state.title).font(.caption.bold())
+                            Spacer()
+                            Button("Salir de pantalla completa", systemImage: "arrow.down.right.and.arrow.up.left") { expanded = false }
+                                .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                        }
+                    } else {
                     Text(settings.isDemoMode ? "DEMO · Datos simulados" : bluetooth.state.title)
                         .font(.headline).foregroundStyle(settings.isDemoMode ? Color.orange : Color.primary)
                     HStack {
@@ -63,23 +89,23 @@ struct DashboardView: View {
                     if !settings.isDemoMode {
                         Text("— Sin lectura. La disponibilidad depende del vehículo.").font(.caption).foregroundStyle(.secondary)
                     }
-                    let data = settings.isDemoMode ? LiveMetric.simulation(elapsed) : bluetooth.metrics
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-                        ForEach(channels) { item in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(item.title).font(.subheadline).lineLimit(2).frame(minHeight: 40, alignment: .topLeading)
-                                Text(data[item.id]?.value.formatted(.number.precision(.fractionLength(item.unit == "bar" ? 2 : ["rpm", "km/h", "s", "%"].contains(item.unit) ? 0 : 1))) ?? "—")
-                                    .font(.title.bold()).monospacedDigit().minimumScaleFactor(0.6).lineLimit(1)
-                                Text(item.unit).font(.caption).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding()
-                                .background(.background, in: RoundedRectangle(cornerRadius: 16))
-                        }
                     }
+                    if channels.isEmpty { Button("Seleccionar indicadores") { options = true } }
+                    instruments
                 }.padding()
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("Mi coche")
-            .toolbar { Button("Ajustes") { options = true } }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(expanded ? .hidden : .visible, for: .navigationBar)
+            .statusBarHidden(expanded)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Pantalla completa", systemImage: "arrow.up.left.and.arrow.down.right") { expanded = true }.labelStyle(.iconOnly)
+                }
+                ToolbarItem(placement: .topBarTrailing) { Button("Ajustes") { options = true } }
+            }
+            .modifier(AutomaticVIN(manager: bluetooth, demo: settings.isDemoMode))
             .sheet(isPresented: $devices) { AdapterPicker(manager: bluetooth) }
             .sheet(isPresented: $options) { ChannelPicker(settings: settings, hidden: selection, refresh: refresh, allowed: settings.isDemoMode || bluetooth.state != .connected ? nil : bluetooth.available) }
             .sheet(isPresented: $showGarage) { GarageScreen(manager: bluetooth) }
@@ -103,10 +129,29 @@ private struct ChannelPicker: View {
     @Bindable var settings: AppSettings
     @Binding var hidden: String
     @Binding var refresh: Double
+    @AppStorage("screenMode") private var mode = "auto"
+    @AppStorage("stayOn") private var stayOn = false
+    @AppStorage("vinPermission") private var permission = "ask"
     let allowed: [String]?
     var body: some View {
         NavigationStack {
             Form {
+                Section("Pantalla") {
+                    Picker("Orientación", selection: $mode) {
+                        Text("Automática").tag("auto")
+                        Text("Vertical").tag("vertical")
+                        Text("Horizontal").tag("horizontal")
+                    }
+                    Toggle("Mantener encendida al conectar", isOn: $stayOn)
+                }
+                Section("Identificación por VIN") {
+                    Text("Al permitirlo, se enviará el VIN de cada coche nuevo a la NHTSA (EE. UU.) para consultar su ficha. La cobertura europea es parcial.").font(.caption)
+                    Picker("Consulta en Internet", selection: $permission) {
+                        Text("Preguntar").tag("ask")
+                        Text("Permitir automáticamente").tag("allow")
+                        Text("Desactivada").tag("deny")
+                    }
+                }
                 Section("Datos") {
                     Toggle("Modo demo", isOn: $settings.isDemoMode)
                     Picker("Intervalo de consulta", selection: $refresh) {
@@ -131,7 +176,7 @@ private struct ChannelPicker: View {
                         }))
                     }
                 }
-                Button("Restablecer ajustes") { hidden = ""; refresh = 2.5; settings.reset() }
+                Button("Restablecer ajustes") { hidden = ""; refresh = 2.5; mode = "auto"; stayOn = false; permission = "ask"; settings.reset() }
             }.navigationTitle("Ajustes").toolbar { Button("Listo") { dismiss() } }
         }
     }
@@ -170,5 +215,57 @@ private struct AdapterPicker: View {
                 .toolbar { Button("Cerrar") { dismiss() } }
                 .onAppear { manager.scan() }.onDisappear { manager.stopSearch() }
         }
+    }
+}
+
+
+private struct AutomaticVIN: ViewModifier {
+    let manager: ELM327BluetoothManager
+    let demo: Bool
+    @AppStorage("vinPermission") private var permission = "ask"
+    @State private var ask = false
+    @State private var notice = ""
+    @State private var attempt = 0
+
+    private var pending: String {
+        guard !demo, manager.state == .connected, let car = manager.garage.current,
+              OBDReply.valid(car.vin), car.decodedVIN != car.vin else { return "" }
+        return car.vin
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .alert("¿Completar las fichas por Internet?", isPresented: $ask) {
+                Button("Permitir para mis coches") { permission = "allow" }
+                Button("Solo en el iPhone", role: .cancel) { permission = "deny" }
+            } message: {
+                Text("Se enviará el VIN completo de este coche y los siguientes a la NHTSA de EE. UU. para buscar el modelo y el motor. Puedes cambiarlo en Ajustes.")
+            }
+            .safeAreaInset(edge: .bottom) {
+                if !notice.isEmpty && !pending.isEmpty && permission == "allow" {
+                    HStack {
+                        Text(notice).font(.caption)
+                        if notice != "Consultando VIN…" { Button("Reintentar") { attempt += 1 } }
+                        Button("Cerrar") { notice = "" }
+                    }.padding(10).background(.regularMaterial)
+                }
+            }
+            .task(id: pending + permission + String(attempt)) {
+                let vin = pending
+                notice = ""
+                ask = false
+                guard !vin.isEmpty else { return }
+                if permission == "ask" { ask = true; return }
+                guard permission == "allow" else { return }
+                notice = "Consultando VIN…"
+                do {
+                    let data = try await VINDecoder.fetch(vin)
+                    guard !Task.isCancelled, permission == "allow", pending == vin, var car = manager.garage.current else { return }
+                    guard try VINDecoder.fill(&car, from: data) else { notice = "Sin datos fiables. Completa la ficha en el garaje."; return }
+                    notice = manager.garage.save(car) ? "" : manager.garage.message
+                } catch {
+                    if !Task.isCancelled { notice = "No se pudo consultar la ficha. Los indicadores siguen disponibles." }
+                }
+            }
     }
 }

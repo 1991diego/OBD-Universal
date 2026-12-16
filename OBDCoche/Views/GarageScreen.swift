@@ -75,12 +75,20 @@ private struct CarEditor: View {
     @State private var photo: Data?
     @State private var error = ""
 
+    private func field(_ key: WritableKeyPath<Car, String?>) -> Binding<String> {
+        Binding(get: { draft[keyPath: key] ?? "" }, set: { draft[keyPath: key] = $0 })
+    }
+
     private func save() {
         var car = manager.garage.cars.first { $0.id == draft.id } ?? draft
         car.vin = draft.vin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        car.make = draft.make.trimmingCharacters(in: .whitespacesAndNewlines)
-        car.model = draft.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        car.engine = draft.engine
+        let concurrent = car.decodedVIN != nil && draft.decodedVIN == nil
+        if !concurrent || !draft.make.isEmpty { car.make = draft.make.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if !concurrent || !draft.model.isEmpty { car.model = draft.model.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if !concurrent || !draft.engine.isEmpty { car.engine = draft.engine }
+        for key in [\Car.year, \Car.displacement, \Car.power, \Car.fuel, \Car.engineCode, \Car.transmission] {
+            if !concurrent || draft[keyPath: key] != nil { car[keyPath: key] = draft[keyPath: key] }
+        }
         guard !car.vin.isEmpty || !car.make.isEmpty || !car.model.isEmpty else { error = "Indica el VIN, la marca o el modelo."; return }
         guard manager.garage.save(car) else { error = manager.garage.message; return }
         if let photo {
@@ -105,6 +113,15 @@ private struct CarEditor: View {
                         .textInputAutocapitalization(.characters).autocorrectionDisabled()
                         .disabled(manager.garage.cars.contains { $0.id == draft.id && !$0.vin.isEmpty })
                     if !error.isEmpty { Text(error).foregroundStyle(.red) }
+                }
+                Section("Ficha técnica") {
+                    TextField("Año modelo", text: field(\.year)).keyboardType(.numberPad)
+                    TextField("Cilindrada (cm³)", text: field(\.displacement)).keyboardType(.numberPad)
+                    TextField("Potencia (CV)", text: field(\.power)).keyboardType(.numberPad)
+                    TextField("Combustible", text: field(\.fuel))
+                    TextField("Código o modelo de motor", text: field(\.engineCode))
+                    TextField("Transmisión", text: field(\.transmission))
+                    if draft.decodedVIN != nil { Text("Datos de NHTSA vPIC y de tu ficha. Revisa los valores antes de usarlos.").font(.caption) }
                 }
                 if !draft.available.isEmpty {
                     Section("Parámetros compatibles en la última detección") {
