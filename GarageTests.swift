@@ -55,6 +55,14 @@ import Foundation
         }
         precondition(OBDProfile.detected("?") == nil)
         precondition(OBDProfile(2,0).order(["010D","0105","0104"]) == ["0105","010D","0104"])
+        precondition(BMWProbe.decode("586F","612 F1 05 62 58 6F 0B B8 00>")?.contains("3.0 bar") == true)
+        precondition(BMWProbe.decode("4408","612F1056244080384")?.contains("90.0") == true)
+        precondition(BMWProbe.decode("4506","612F10462450650")?.contains("80") == true)
+        precondition(BMWProbe.decode("4015","612F105624015001E")?.contains("30") == true)
+        precondition(BMWProbe.decode("411E","612F10662411E00005A")?.contains("90") == true)
+        for bad in ["612F1037F2231","612F10562440803","618F1056244080384","612F1056257C30384","NO DATA"] {
+            precondition(BMWProbe.decode("4408",bad) == nil)
+        }
         print("Garage tests passed including ELM and PID checks")
     }
 }
