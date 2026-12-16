@@ -147,6 +147,7 @@ private struct ChannelPicker: View {
                     }
                 }
                 ProtocolOptions(manager: manager)
+                BMWReadings(manager: manager)
                 Section("Pantalla") {
                     Picker("Orientación", selection: $mode) {
                         Text("Automática").tag("auto")
@@ -318,6 +319,26 @@ private struct ProtocolChoice: View {
             Text("Prioriza turbo y presión de combustible. En automático prueba primero CAN 11 bits a 500 kbit/s.").font(.caption)
         } else if car == 2 {
             Text("Prioriza refrigerante, caudal de aire y turbo. Empieza en automático.").font(.caption)
+        }
+    }
+}
+
+
+private struct BMWReadings: View {
+    let manager: ELM327BluetoothManager
+    var body: some View {
+        if manager.state == .connected && manager.bmwCar != 0 {
+            Section("BMW · Lectura experimental") {
+                Text(OBDProfile.cars[manager.bmwCar])
+                if manager.canTestBMW {
+                    Button(manager.testingBMW ? "Consultando…" : "Consultar parámetros BMW") { manager.testBMW() }
+                        .disabled(manager.testingBMW || manager.waitingVIN)
+                    ForEach(manager.bmwResults, id: \.self) { row in Text(row).font(.caption.monospaced()) }
+                    Text("Lectura puntual. Se pausa el cuadro durante la consulta. Valores orientativos según OBDb, sin validar en tu motor. Se muestra el DID y, si se reconoce, el dato hexadecimal.").font(.footnote)
+                } else {
+                    Text("Requiere CAN 11 bits a 500 kbit/s confirmado por el adaptador.").font(.footnote)
+                }
+            }
         }
     }
 }
