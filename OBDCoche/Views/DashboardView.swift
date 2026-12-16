@@ -146,6 +146,7 @@ private struct ChannelPicker: View {
                             .font(.caption.monospaced()).textSelection(.enabled)
                     }
                 }
+                ProtocolOptions(manager: manager)
                 Section("Pantalla") {
                     Picker("Orientación", selection: $mode) {
                         Text("Automática").tag("auto")
@@ -186,7 +187,7 @@ private struct ChannelPicker: View {
                         }))
                     }
                 }
-                Button("Restablecer ajustes") { hidden = ""; refresh = 2.5; mode = "auto"; stayOn = false; permission = "ask"; settings.reset() }
+                Button("Restablecer ajustes") { hidden = ""; refresh = 2.5; mode = "auto"; stayOn = false; permission = "ask"; for id in OBDProfile.cars.indices { UserDefaults.standard.removeObject(forKey: "obdProtocol_\(id)") }; UserDefaults.standard.removeObject(forKey: "obdProfile"); settings.reset() }
             }.navigationTitle("Ajustes").toolbar { Button("Listo") { dismiss() } }
         }
     }
@@ -277,5 +278,46 @@ private struct AutomaticVIN: ViewModifier {
                     if !Task.isCancelled { notice = "No se pudo consultar la ficha. Los indicadores siguen disponibles." }
                 }
             }
+    }
+}
+
+private struct ProtocolOptions: View {
+    let manager: ELM327BluetoothManager
+    @AppStorage("obdProfile") private var car = 0
+
+    var body: some View {
+        Section("Conexión OBD") {
+            Picker("Perfil", selection: $car) {
+                ForEach(OBDProfile.cars.indices, id: \.self) { i in
+                    Text(OBDProfile.cars[i]).tag(i)
+                }
+            }.pickerStyle(.navigationLink)
+            ProtocolChoice(car: car).id(car)
+            if manager.state == .connected && !manager.activeProtocol.isEmpty {
+                LabeledContent("Protocolo activo", value: manager.activeProtocol)
+            }
+            Text("Elige el perfil antes de conectar. Cada perfil recuerda su protocolo. Si ya estás conectado, desconecta y vuelve a conectar.").font(.footnote)
+        }
+    }
+}
+
+private struct ProtocolChoice: View {
+    let car: Int
+    @AppStorage private var choice: Int
+    init(car: Int) {
+        self.car = car
+        _choice = AppStorage(wrappedValue: 0, "obdProtocol_\(car)")
+    }
+    var body: some View {
+        Picker("Protocolo", selection: $choice) {
+            ForEach(OBDProfile.protocols.indices, id: \.self) { i in
+                Text(OBDProfile.protocols[i]).tag(i)
+            }
+        }.pickerStyle(.navigationLink)
+        if car == 1 {
+            Text("Prioriza turbo y presión de combustible. En automático prueba primero CAN 11 bits a 500 kbit/s.").font(.caption)
+        } else if car == 2 {
+            Text("Prioriza refrigerante, caudal de aire y turbo. Empieza en automático.").font(.caption)
+        }
     }
 }
