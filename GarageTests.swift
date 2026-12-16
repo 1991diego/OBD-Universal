@@ -63,6 +63,18 @@ import Foundation
         for bad in ["612F1037F2231","612F10562440803","618F1056244080384","612F1056257C30384","NO DATA"] {
             precondition(BMWProbe.decode("4408",bad) == nil)
         }
+        precondition(DieselPID.regen.decode("418B7303FF003C012C").first == "En curso · activa")
+        precondition(DieselPID.pressure.decode("417A01FFF600000000") == ["Diferencial · -1.00 mbar"])
+        precondition(DieselPID.temp.decode("417C010578000000000000") == ["Entrada · 100.00 °C"])
+        precondition(DieselPID.turbo.decode("00C\r0: 41 70 03 19 00 0C\r1: 80 00 00 00 00 00>") == ["Solicitada · 2.00 bar","Medida · 1.00 bar"])
+        precondition(DieselPID.rail.decode("416D010FA00000000000000000") == ["Solicitada · 400.00 bar"])
+        precondition(DieselPID.balance.decode("41920808").count == 1)
+        precondition(DieselPID.timing.decode("415D6900") == ["Respecto al PMS · 0.00 °"])
+        precondition(DieselPID.fuel.decode("41A20100") == ["Por cilindro · 8.00 mg/carrera"])
+        precondition(DieselPID.regen.decode("418B00000000000000").isEmpty)
+        precondition(DieselPID.turbo.decode("41700319").isEmpty)
+        precondition(DieselPID.speed.decode("41740127100000") == ["Turbo · 100000 rpm"])
+        precondition(DieselPID.geometry.decode("41710300FF000000").count == 2)
         print("Garage tests passed including ELM and PID checks")
     }
 }
