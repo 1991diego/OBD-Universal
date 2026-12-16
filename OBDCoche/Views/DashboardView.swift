@@ -4,6 +4,7 @@ import CoreBluetooth
 struct DashboardView: View {
     @Bindable var bluetooth: ELM327BluetoothManager
     @Bindable var settings: AppSettings
+    @State private var diesel = false
     @State private var devices = false
     @State private var options = false
     @State private var elapsed = 0.0
@@ -84,6 +85,7 @@ struct DashboardView: View {
                     }
                     if !settings.isDemoMode {
                         GarageBanner(manager: bluetooth, showing: $showGarage)
+                        DieselButton(manager: bluetooth, presented: $diesel)
                     }
                     Button("Elegir parámetros · \(channels.count) de 22") { options = true }
                     if !settings.isDemoMode {
@@ -340,5 +342,52 @@ private struct BMWReadings: View {
                 }
             }
         }
+    }
+}
+
+private struct DieselButton: View {
+    let manager: ELM327BluetoothManager
+    @Binding var presented: Bool
+    var body: some View {
+        if manager.state == .connected && manager.bmwCar != 0 {
+            Button("Diésel en directo", systemImage: "gauge.with.dots.needle.67percent") { presented = true }
+                .disabled(manager.waitingVIN || manager.testingBMW)
+                .sheet(isPresented: $presented) { DieselPanel(manager: manager) }
+        }
+    }
+}
+
+private struct DieselPanel: View {
+    let manager: ELM327BluetoothManager
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(OBDProfile.cars[manager.bmwCar]) {
+                    ForEach(["rpm","boost","0123"], id: \.self) { key in
+                        if let m = manager.metrics[key] {
+                            LabeledContent(m.title, value: String(format: "%.2f",m.value) + " " + m.unit)
+                        }
+                    }
+                    Text("Solo se actualizan los datos de este panel mientras está abierto. La cantidad por cilindro es común. Las correcciones individuales requieren diagnóstico BMW.").font(.caption)
+                }
+                ForEach(DieselPID.allCases, id: \.self) { pid in
+                    Section(pid.title + " · " + pid.rawValue) {
+                        if !manager.discovery.contains(pid.number) {
+                            Text("PID no anunciado por la centralita").foregroundStyle(.secondary)
+                        } else if let rows = manager.dieselValues[pid], let date = manager.dieselTime[pid] {
+                            if rows.isEmpty { Text("Sin lectura válida") }
+                            ForEach(rows, id: \.self) { row in Text(row).monospacedDigit() }
+                            Text(date.formatted(.dateTime.hour().minute().second())).font(.caption).foregroundStyle(.secondary)
+                        } else { ProgressView("Esperando lectura…") }
+                    }
+                }
+            }
+            .navigationTitle("Diésel en directo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Cerrar") { dismiss() } }
+        }
+        .onAppear { manager.setDiesel(true) }
+        .onDisappear { manager.setDiesel(false) }
     }
 }
