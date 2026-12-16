@@ -266,3 +266,58 @@ enum DieselPID: String, CaseIterable {
         return []
     }
 }
+
+/*
+ EdiabasX SGBD measurement tables:
+ https://github.com/emdzej/ediabasx-docs-sgbd/tree/main/docs/sgbd
+ d70bx7a0 / D83BX7C0: IMRUP, IMASOEL, IDSLRE, IMKZ1...4.
+ D60M47A0: PFlt_mSot, PFlt_mAshOil, PFlt_lSnceRgnu16_mp, InjVlv_qFBCCyl.
+ */
+enum DDEReading: Int, CaseIterable {
+    case soot, ash, injector1, injector2, injector3, injector4, distance
+    func id(_ car: Int) -> String {
+        (car == 1 ? ["44BE","44BD","5570","5571","5572","5573","44BF"]
+                  : ["00D4","00D3","177A","177B","177C","177D","00D1"])[rawValue]
+    }
+    func label(_ car: Int) -> String {
+        switch self {
+        case .soot: return "Hollín"
+        case .ash: return "Cenizas de aceite"
+        case .distance: return "Desde la última regeneración completa"
+        default: return (car == 1 ? "Orden de encendido · posición " : "Cilindro ") + String(rawValue-1)
+        }
+    }
+    func request(_ car: Int, extended: Bool) -> String {
+        if car == 2 { return "12042C10" + id(car) }
+        return (extended ? "22" : "120322") + id(car)
+    }
+    func decode(_ raw: String, car: Int) -> UInt32? {
+        guard car == 1 || car == 2 else { return nil }
+        let frames = raw.uppercased().split { $0.isNewline || $0 == ">" }.map { $0.filter { !$0.isWhitespace } }
+            .filter { $0.hasPrefix("612F1") }
+        guard let first = frames.first, frames.allSatisfy({ $0.count <= 19 && $0.count % 2 == 1 && $0.allSatisfy { $0.isHexDigit } }) else { return nil }
+        if car == 1 && self == .distance {
+            guard frames.count == 2, first.count == 19, first.hasPrefix("612F110076244BF"),
+                  frames[1].hasPrefix("612F121"), frames[1].count >= 11 else { return nil }
+            let data = String(first.suffix(4)) + String(frames[1].dropFirst(7).prefix(4))
+            guard let n = UInt32(data,radix:16), n < UInt32.max else { return nil }
+            return n
+        }
+        let prefix = car == 1 ? "612F10562" + id(car) : "612F1046C10"
+        guard frames.count == 1, first.hasPrefix(prefix), first.count >= prefix.count+4,
+              let n = UInt32(first.dropFirst(prefix.count).prefix(4),radix:16), n < 65535 else { return nil }
+        return n
+    }
+    func format(_ n: UInt32, car: Int, dde: Int) -> String {
+        let v = Double(n)
+        switch self {
+        case .soot, .ash: return String(format:"%.2f g",v * (car == 1 ? 0.015259 : 0.01))
+        case .distance: return String(format:"%.3f km",v * (car == 1 ? 0.001 : 0.128))
+        default:
+            if car == 1 && dde != 7 && dde != 8 { return String(format:"Bruto %04X",n) }
+            let correction = car == 2 ? v * 0.003052 - 99.998993 :
+                (dde == 8 ? v * 0.01 - 327.67 : v * 0.003052 - 100)
+            return String(format:"%+.3f mg/carrera",correction)
+        }
+    }
+}

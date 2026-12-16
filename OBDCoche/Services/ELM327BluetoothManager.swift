@@ -91,6 +91,75 @@ final class ELM327BluetoothManager: NSObject {
         }
     }
 
+    private(set) var ddeLive = false
+    private(set) var ddeNotice = ""
+    private(set) var ddeRaw: [DDEReading:UInt32] = [:]
+    private(set) var ddeDates: [DDEReading:Date] = [:]
+    private var extended = false
+    private var flow = false
+    private var restoring = false
+    private var ddeCycle: [String] {
+        DDEReading.allCases.filter { $0 != .distance || profile.car == 2 || (extended && flow) }
+            .map { $0.request(profile.car,extended: extended) }
+    }
+    func startDDE() {
+        guard canTestBMW, dieselLive, !testingBMW, scanOwner == nil, !waitingVIN else { return }
+        testingBMW = true
+        ddeLive = true
+        extended = false
+        flow = false
+        restoring = false
+        ddeRaw = [:]
+        ddeDates = [:]
+        ddeNotice = "Preparando el adaptador…"
+        commandQueue.removeAll()
+        var setup = ["ATH1","ATSH6F1","ATCRA612"]
+        if profile.car == 1 { setup += ["ATCEA12","ATFCSH6F1","ATFCSD12300000","ATFCSM1"] }
+        else { setup.append("ATCAF0") }
+        enqueue(setup)
+    }
+
+    func stopDDE() {
+        guard ddeLive else { return }
+        ddeLive = false
+        restoring = true
+        commandQueue.removeAll()
+        if flow || currentCommand == "ATFCSM1" { commandQueue.append("ATFCSM0") }
+        if extended || currentCommand == "ATCEA12" { commandQueue.append("ATCEA") }
+        enqueue(restoreBMW)
+    }
+
+    private func processDDE(_ command: String, _ response: String) {
+        let answer = response.uppercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ">")))
+        if answer.isEmpty {
+            fail("Sin respuesta del adaptador durante la consulta BMW. Vuelve a conectar.")
+            return
+        }
+        if command.hasPrefix("AT") {
+            if answer == "OK" {
+                if command == "ATCEA12" { extended = true }
+                if command == "ATFCSM1" { flow = true }
+            } else if command == "ATCEA12" {
+                commandQueue = ["ATCAF0"]
+                ddeNotice = "Sin dirección extendida. Distancia no disponible."
+            } else if command.hasPrefix("ATFC") {
+                commandQueue.removeAll()
+                ddeNotice = "El adaptador no confirmó el control de flujo para la distancia."
+            } else {
+                ddeNotice = "Adaptador incompatible con " + command
+                stopDDE()
+                return
+            }
+            if commandQueue.isEmpty {
+                if profile.car == 2 || flow { ddeNotice = "" }
+                commandQueue = ddeCycle
+            }
+        } else if let field = DDEReading.allCases.first(where: { $0.request(profile.car,extended: extended) == command }) {
+            ddeRaw[field] = field.decode(response,car: profile.car)
+            ddeDates[field] = Date()
+        }
+    }
+
     private(set) var testingBMW = false
     private(set) var bmwResults: [String] = []
     var bmwCar: Int { profile.car }
@@ -182,6 +251,11 @@ final class ELM327BluetoothManager: NSObject {
         waitingVIN = false
         misses = 0
         garage.active = nil
+        ddeLive = false
+        restoring = false
+        ddeNotice = ""
+        ddeRaw = [:]
+        ddeDates = [:]
         dieselLive = false
         dieselValues.removeAll()
         dieselTime.removeAll()
@@ -276,6 +350,20 @@ final class ELM327BluetoothManager: NSObject {
             bmwResults = []
             note(OBDProfile.cars[profile.car] + " · " + profile.setup)
             enqueue(["ATD", "ATE0", "ATL0", "ATH0", profile.setup, "010C", "010D", "0100", "ATDPN", "0902"])
+            return
+        }
+        if restoring {
+            if restoreBMW.contains(command) || ["ATCEA","ATFCSM0"].contains(command) {
+                guard reply.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ">"))) == "OK" else {
+                    fail("No se pudo restaurar el modo OBD. Vuelve a conectar.")
+                    return
+                }
+                if command == "ATCAF1" { restoring = false; testingBMW = false }
+            }
+            return
+        }
+        if ddeLive && !command.hasPrefix("01") {
+            processDDE(command,response)
             return
         }
         if testingBMW && command.hasPrefix("120322") {
@@ -402,7 +490,8 @@ final class ELM327BluetoothManager: NSObject {
                         self.canRead(command) && (self.selected.contains(command.metricID) ||
                         (self.selected.contains("boost") && (command == .baro || command == .intakePressure)))
                     }
-                    self.enqueue(self.dieselLive ? self.dieselQueries : self.profile.order(queries.map(\.rawValue)))
+                    if self.ddeLive { self.enqueue(self.ddeCycle) }
+                    else if !self.testingBMW { self.enqueue(self.dieselLive ? self.dieselQueries : self.profile.order(queries.map(\.rawValue))) }
                 }
                 try? await Task.sleep(for: .seconds(max(1, self.interval)))
             }
