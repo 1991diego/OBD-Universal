@@ -401,23 +401,29 @@ private struct DDEPanel: View {
     @State private var confirmed = false
     var body: some View {
         Section("BMW DDE · Experimental") {
-            if !manager.canTestBMW {
+            if let id = manager.identity, (id.scale == 6) != (manager.bmwCar == 2) {
+                Text("La DDE detectada no coincide con el perfil. Cambia de perfil y vuelve a conectar.")
+            } else if !manager.canTestBMW {
                 Text("Se necesita CAN 11 bits a 500 kbit/s confirmado. Esta consulta no admite línea K.")
             } else if manager.ddeLive {
                 Button("Volver a los PID estándar") { manager.stopDDE() }
                 if manager.bmwCar == 1 {
+                    if let id = manager.identity, id.scale != 0 {
+                        Text(id.name + " · Escala automática")
+                    } else {
                     Picker("Escala de inyectores", selection: $scale) {
                         Text("Sin confirmar").tag(0)
                         Text("DDE 7 · B47").tag(7)
                         Text("DDE 8.32").tag(8)
                     }
-                    Text("Selecciona solo la DDE identificada. Las posiciones siguen el orden de encendido y pueden diferir de la numeración física.").font(.caption)
+                    }
+                    Text("Las posiciones siguen el orden de encendido y pueden diferir de la numeración física.").font(.caption)
                 }
                 ForEach(DDEReading.allCases, id: \.self) { item in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.label(manager.bmwCar)).font(.subheadline)
                         if let n = manager.ddeRaw[item] {
-                            Text(item.format(n,car: manager.bmwCar,dde: scale)).font(.title3.bold()).monospacedDigit()
+                            Text(item.format(n,car: manager.bmwCar,dde: (manager.identity?.scale ?? 0) == 0 ? scale : (manager.identity?.scale ?? 0))).font(.title3.bold()).monospacedDigit()
                         } else {
                             Text(manager.ddeDates[item] == nil ? "—" : "Sin lectura válida").foregroundStyle(.secondary)
                         }
@@ -432,11 +438,11 @@ private struct DDEPanel: View {
             } else if manager.testingBMW {
                 ProgressView("Restaurando OBD…")
             } else {
-                if manager.bmwCar == 2 {
+                if manager.bmwCar == 2 && manager.identity?.scale != 6 {
                     Toggle("Confirmo M47TU2 con DDE 6.0",isOn: $confirmed)
                 }
                 Button("Ver DPF e inyectores BMW en directo") { manager.startDDE() }
-                    .disabled(manager.bmwCar == 2 && !confirmed)
+                    .disabled(manager.bmwCar == 2 && manager.identity?.scale != 6 && !confirmed)
                 Text("Consulta la DDE en lugar del cuadro estándar. Valores calculados por la centralita. La compatibilidad depende de su versión y del adaptador.").font(.caption)
             }
             if !manager.ddeNotice.isEmpty { Text(manager.ddeNotice).font(.footnote) }

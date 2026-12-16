@@ -10,6 +10,7 @@ struct GarageBanner: View {
                 Label(manager.garage.current?.title ?? "Mi garaje", systemImage: "car.2.fill")
             }.buttonStyle(.bordered)
             if manager.state == .connected {
+                if !manager.identityStatus.isEmpty { Text(manager.identityStatus).font(.caption.bold()) }
                 if manager.waitingVIN { Text("Identificando vehículo…").font(.caption) }
                 else if manager.garage.current == nil {
                     Text("Sin VIN válido. Elige o añade un coche en Mi garaje.").font(.caption)
@@ -46,6 +47,7 @@ struct GarageScreen: View {
                                 } else { Image(systemName: "car.fill").font(.title2) }
                                 VStack(alignment: .leading) {
                                     Text(car.title).font(.headline)
+                                    if let id = car.dde { Text(id.name + " · " + id.code).font(.caption.monospaced()) }
                                     if !car.engine.isEmpty { Text(car.engine) }
                                     Text(car.vin.isEmpty ? "Sin VIN" : "VIN · " + String(car.vin.suffix(6))).font(.caption)
                                     if let date = car.last { Text(date.formatted()).font(.caption) }
