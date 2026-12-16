@@ -35,6 +35,17 @@ final class ELM327BluetoothManager: NSObject {
     private var pollTask: Task<Void, Never>?
     private var hasConfiguredELM = false
 
+    var interval = 2.5
+    var selected = Set(LiveMetric.channels.map(\.id))
+    private(set) var names: [UUID: String] = [:]
+    private(set) var signal: [UUID: Int] = [:]
+    private var sequence = 0
+
+    func stopSearch() {
+        central.stopScan()
+        if state == .scanning { state = .idle }
+    }
+
     override init() {
         super.init()
         central = CBCentralManager(delegate: self, queue: .main)
@@ -46,6 +57,8 @@ final class ELM327BluetoothManager: NSObject {
             return
         }
         peripherals.removeAll()
+        names.removeAll()
+        signal.removeAll()
         state = .scanning
         central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
     }
@@ -59,7 +72,12 @@ final class ELM327BluetoothManager: NSObject {
     }
 
     func disconnect() {
+        stopSearch()
         pollTask?.cancel()
+        sequence += 1
+        writeCharacteristic = nil
+        notifyCharacteristic = nil
+        responseBuffer = ""
         commandQueue.removeAll()
         currentCommand = nil
         if let activePeripheral { central.cancelPeripheralConnection(activePeripheral) }
@@ -76,6 +94,8 @@ final class ELM327BluetoothManager: NSObject {
     private func sendNextCommandIfPossible() {
         guard currentCommand == nil, !commandQueue.isEmpty, let peripheral = activePeripheral, let characteristic = writeCharacteristic else { return }
         let command = commandQueue.removeFirst()
+        sequence += 1
+        let token = sequence
         currentCommand = command
         responseBuffer = ""
         let payload = Data((command + "\r").utf8)
@@ -84,7 +104,8 @@ final class ELM327BluetoothManager: NSObject {
 
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2))
-            guard self?.currentCommand == command else { return }
+            guard self?.sequence == token, self?.currentCommand == command else { return }
+            self?.invalidate(command)
             self?.currentCommand = nil
             self?.sendNextCommandIfPossible()
         }
@@ -92,10 +113,11 @@ final class ELM327BluetoothManager: NSObject {
 
     private func configureELM() {
         state = .configuring
+        let device = activePeripheral
         enqueue(["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0"])
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(4))
-            guard let self, self.activePeripheral != nil else { return }
+            guard let self, self.activePeripheral === device, self.state == .configuring else { return }
             self.state = .connected
             self.startPolling()
         }
@@ -106,10 +128,22 @@ final class ELM327BluetoothManager: NSObject {
         pollTask = Task { @MainActor [weak self] in
             guard let self else { return }
             while !Task.isCancelled, self.state == .connected {
-                self.enqueue(OBDCommand.allCases.map(\.rawValue))
-                try? await Task.sleep(for: .seconds(2.5))
+                if self.commandQueue.isEmpty && self.currentCommand == nil {
+                    let queries = OBDCommand.allCases.filter { command in
+                        self.selected.contains(command.metricID) ||
+                        (self.selected.contains("boost") && (command == .baro || command == .intakePressure))
+                    }
+                    self.enqueue(queries.map(\.rawValue))
+                }
+                try? await Task.sleep(for: .seconds(max(1, self.interval)))
             }
         }
+    }
+
+    private func invalidate(_ raw: String) {
+        guard let command = OBDCommand(rawValue: raw) else { return }
+        metrics[command.metricID] = nil
+        if command == .baro || command == .intakePressure { metrics["boost"] = nil }
     }
 
     private func consumeResponse(_ text: String) {
@@ -121,9 +155,14 @@ final class ELM327BluetoothManager: NSObject {
         currentCommand = nil
         defer { sendNextCommandIfPossible() }
 
-        guard let sentCommand, let command = OBDCommand(rawValue: sentCommand),
+        guard let sentCommand else { return }
+        invalidate(sentCommand)
+        guard let command = OBDCommand(rawValue: sentCommand),
               let bytes = parsePIDResponse(response, expectedPID: sentCommand) else { return }
         if let metric = command.metric(from: bytes) { metrics[metric.id] = metric }
+        if let map = metrics["intakePressure"], let baro = metrics["0133"], baro.value > 0 {
+            metrics["boost"] = .boost(map.value, baro.value)
+        }
     }
 
     private func parsePIDResponse(_ response: String, expectedPID: String) -> [UInt8]? {
@@ -150,11 +189,16 @@ extension ELM327BluetoothManager: @MainActor CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String : Any], rssi RSSI: NSNumber) {
+        guard state == .scanning, (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue != false else { return }
+        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
+        names[peripheral.identifier] = name
+        signal[peripheral.identifier] = RSSI.intValue
         guard !peripherals.contains(where: { $0.identifier == peripheral.identifier }) else { return }
         peripherals.append(peripheral)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard activePeripheral === peripheral else { return }
         peripheral.delegate = self
         peripheral.discoverServices(nil)
     }
@@ -165,19 +209,21 @@ extension ELM327BluetoothManager: @MainActor CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard activePeripheral?.identifier == peripheral.identifier else { return }
-        pollTask?.cancel()
         activePeripheral = nil
+        disconnect()
         state = .idle
     }
 }
 
 extension ELM327BluetoothManager: @MainActor CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard activePeripheral === peripheral else { return }
         guard error == nil else { state = .failed("No se encontraron servicios BLE"); return }
         peripheral.services?.forEach { peripheral.discoverCharacteristics(nil, for: $0) }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard activePeripheral === peripheral else { return }
         guard error == nil, let characteristics = service.characteristics else { return }
         for characteristic in characteristics {
             if characteristic.properties.contains(.notify) || characteristic.properties.contains(.indicate) {
@@ -194,6 +240,7 @@ extension ELM327BluetoothManager: @MainActor CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard activePeripheral === peripheral else { return }
         guard error == nil, let data = characteristic.value, let text = String(data: data, encoding: .utf8) else { return }
         consumeResponse(text)
     }
