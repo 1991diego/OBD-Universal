@@ -35,6 +35,49 @@ final class ELM327BluetoothManager: NSObject {
     private var pollTask: Task<Void, Never>?
     private var hasConfiguredELM = false
 
+    let garage = Garage()
+    private(set) var discovery = Set<Int>()
+    private(set) var checked = Set<Int>()
+    private(set) var diagnostic = ""
+    private var scanOwner: UUID?
+
+    func canRead(_ command: OBDCommand) -> Bool {
+        guard let pid = Int(command.rawValue.suffix(2), radix: 16) else { return true }
+        return !checked.contains(((pid - 1) / 32) * 32) || discovery.contains(pid)
+    }
+
+    var available: [String] {
+        var list = OBDCommand.allCases.filter { canRead($0) }.map(\.metricID)
+        if canRead(.baro) && canRead(.intakePressure) { list.append("boost") }
+        return list
+    }
+
+    func choose(_ car: Car) {
+        guard state == .connected, garage.active == nil else { return }
+        var copy = car
+        copy.last = Date()
+        if checked.count == 3 { copy.available = available }
+        if garage.save(copy) { garage.active = copy.id; applyProfile() }
+    }
+
+    func applyProfile() {
+        guard var car = garage.current else { return }
+        interval = car.interval
+        selected = Set(LiveMetric.channels.map(\.id)).subtracting(car.hidden.components(separatedBy: ","))
+        if checked.count == 3 && car.available != available {
+            car.available = available
+            garage.save(car)
+        }
+    }
+
+    func readCodes() {
+        guard state == .connected, let id = garage.active, scanOwner == nil else { return }
+        scanOwner = id
+        diagnostic = "Leyendo averías…"
+        commandQueue.insert("03", at: 0)
+        sendNextCommandIfPossible()
+    }
+
     var interval = 2.5
     var selected = Set(LiveMetric.channels.map(\.id))
     private(set) var names: [UUID: String] = [:]
@@ -72,6 +115,11 @@ final class ELM327BluetoothManager: NSObject {
     }
 
     func disconnect() {
+        garage.active = nil
+        checked.removeAll()
+        discovery.removeAll()
+        diagnostic = ""
+        scanOwner = nil
         stopSearch()
         pollTask?.cancel()
         sequence += 1
@@ -103,23 +151,49 @@ final class ELM327BluetoothManager: NSObject {
         peripheral.writeValue(payload, for: characteristic, type: type)
 
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: .seconds(["0100","0902","03"].contains(command) ? 12 : 3))
             guard self?.sequence == token, self?.currentCommand == command else { return }
             self?.invalidate(command)
             self?.currentCommand = nil
+            self?.handleReply(command, "")
             self?.sendNextCommandIfPossible()
         }
     }
 
     private func configureELM() {
         state = .configuring
-        let device = activePeripheral
-        enqueue(["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0"])
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(4))
-            guard let self, self.activePeripheral === device, self.state == .configuring else { return }
-            self.state = .connected
-            self.startPolling()
+        enqueue(["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0", "0100", "0902"])
+    }
+
+    private func handleReply(_ command: String, _ response: String) {
+        switch command {
+        case "0100", "0120", "0140":
+            guard let base = Int(command.suffix(2), radix: 16),
+                  let supported = OBDReply.supported(response, base: base) else { return }
+            checked.insert(base)
+            discovery.formUnion(supported)
+            if base < 64 {
+                if supported.contains(base + 32) {
+                    commandQueue.insert(base == 0 ? "0120" : "0140", at: 0)
+                } else {
+                    checked.formUnion(base == 0 ? [32,64] : [64])
+                }
+            }
+        case "0902":
+            guard state == .configuring else { return }
+            if let vin = OBDReply.vin(response) { garage.identify(vin) }
+            applyProfile()
+            state = .connected
+            startPolling()
+        case "03":
+            defer { scanOwner = nil }
+            guard var car = garage.current, car.id == scanOwner, let codes = OBDReply.faults(response) else {
+                diagnostic = "Sin respuesta válida de diagnóstico."
+                return
+            }
+            car.history.insert(ScanRecord(codes: codes), at: 0)
+            diagnostic = garage.save(car) ? (codes.isEmpty ? "Sin códigos almacenados" : codes.joined(separator: " · ")) : garage.message
+        default: break
         }
     }
 
@@ -130,8 +204,8 @@ final class ELM327BluetoothManager: NSObject {
             while !Task.isCancelled, self.state == .connected {
                 if self.commandQueue.isEmpty && self.currentCommand == nil {
                     let queries = OBDCommand.allCases.filter { command in
-                        self.selected.contains(command.metricID) ||
-                        (self.selected.contains("boost") && (command == .baro || command == .intakePressure))
+                        self.canRead(command) && (self.selected.contains(command.metricID) ||
+                        (self.selected.contains("boost") && (command == .baro || command == .intakePressure)))
                     }
                     self.enqueue(queries.map(\.rawValue))
                 }
@@ -156,6 +230,7 @@ final class ELM327BluetoothManager: NSObject {
         defer { sendNextCommandIfPossible() }
 
         guard let sentCommand else { return }
+        handleReply(sentCommand, response)
         invalidate(sentCommand)
         guard let command = OBDCommand(rawValue: sentCommand),
               let bytes = parsePIDResponse(response, expectedPID: sentCommand) else { return }
@@ -185,7 +260,7 @@ final class ELM327BluetoothManager: NSObject {
 extension ELM327BluetoothManager: @MainActor CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         isBluetoothReady = central.state == .poweredOn
-        if central.state != .poweredOn { state = .failed("Bluetooth no disponible") }
+        if central.state != .poweredOn { disconnect(); state = .failed("Bluetooth no disponible") }
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String : Any], rssi RSSI: NSNumber) {
@@ -204,6 +279,7 @@ extension ELM327BluetoothManager: @MainActor CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard activePeripheral === peripheral else { return }
         state = .failed("No se pudo conectar al adaptador")
     }
 
