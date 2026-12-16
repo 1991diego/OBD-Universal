@@ -91,6 +91,61 @@ final class ELM327BluetoothManager: NSObject {
         }
     }
 
+    private(set) var identity: BMWIdentity?
+    private(set) var identityStatus = ""
+    private var identifyingVIN: String?
+    private var idAddress = false
+    private var idFlow = false
+    private var idCleanup = false
+
+    private func identifyBMW(_ vin: String) {
+        guard Car.manufacturer(vin) == "BMW" || Car.manufacturer(vin) == "BMW M" else { return }
+        guard activeProtocol == OBDProfile.protocols[6] else {
+            identityStatus = "DDE sin confirmar · Se requiere CAN 11/500"
+            return
+        }
+        identifyingVIN = vin
+        testingBMW = true
+        idAddress = false
+        idFlow = false
+        idCleanup = false
+        identityStatus = "Identificando DDE…"
+        enqueue(["ATH1","ATSH6F1","ATCRA612","ATCAF0","120322F150"])
+    }
+
+    private func handleIdentity(_ command: String, _ raw: String, vin: String) {
+        let answer = raw.uppercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ">")))
+        if idCleanup {
+            guard answer == "OK" else { fail("No se pudo restaurar OBD tras identificar la DDE. Vuelve a conectar."); return }
+            if command == "ATCAF1" {
+                identifyingVIN = nil
+                testingBMW = false
+            }
+            return
+        }
+        if command.hasPrefix("AT") && answer == "OK" {
+            if command == "ATCEA12" { idAddress = true }
+            if command == "ATFCSM1" { idFlow = true }
+            return
+        }
+        if command == "120322F150" || command == "1A80" {
+            if let detected = BMWIdentity.parse(raw,kwp:command == "1A80") {
+                identity = detected
+                identityStatus = detected.name
+                if !garage.rememberDDE(detected,vin:vin) { identityStatus += " · sin guardar" }
+                if profile.car != 0 && ((detected.scale == 6) != (profile.car == 2)) {
+                    identityStatus += " · Revisa el perfil BMW"
+                }
+            } else if command == "120322F150" && !answer.isEmpty && !answer.contains("62F150") && !answer.contains("62 F1 50") {
+                commandQueue = ["ATCAF1","ATCEA12","ATFCSH6F1","ATFCSD12300000","ATFCSM1","1A80"]
+                return
+            }
+        }
+        if identity == nil { identityStatus = "DDE sin confirmar en esta conexión" }
+        idCleanup = true
+        commandQueue = (idFlow ? ["ATFCSM0"] : []) + (idAddress ? ["ATCEA"] : []) + restoreBMW
+    }
+
     private(set) var ddeLive = false
     private(set) var ddeNotice = ""
     private(set) var ddeRaw: [DDEReading:UInt32] = [:]
@@ -163,7 +218,10 @@ final class ELM327BluetoothManager: NSObject {
     private(set) var testingBMW = false
     private(set) var bmwResults: [String] = []
     var bmwCar: Int { profile.car }
-    var canTestBMW: Bool { state == .connected && profile.car != 0 && activeProtocol == OBDProfile.protocols[6] }
+    var canTestBMW: Bool {
+        if let identity, (identity.scale == 6) != (profile.car == 2) { return false }
+        return state == .connected && profile.car != 0 && activeProtocol == OBDProfile.protocols[6]
+    }
     private let restoreBMW = ["ATSH7DF","ATAR","ATH0","ATCAF1"]
     func testBMW() {
         guard canTestBMW, !testingBMW, scanOwner == nil, !waitingVIN else { return }
@@ -251,6 +309,9 @@ final class ELM327BluetoothManager: NSObject {
         waitingVIN = false
         misses = 0
         garage.active = nil
+        identity = nil
+        identifyingVIN = nil
+        identityStatus = ""
         ddeLive = false
         restoring = false
         ddeNotice = ""
@@ -297,7 +358,7 @@ final class ELM327BluetoothManager: NSObject {
         peripheral.writeValue(payload, for: characteristic, type: type)
 
         Task { @MainActor [weak self] in
-            let seconds = command == "010C" && self?.state == .configuring ? 9 : (command == "03" || command == "0902" ? 5 : 2)
+            let seconds = command == "010C" && self?.state == .configuring ? 9 : (command == "03" || command == "0902" || command == "1A80" ? 5 : 2)
             try? await Task.sleep(for: .seconds(seconds))
             guard self?.sequence == token, self?.currentCommand == command else { return }
             self?.invalidate(command)
@@ -350,6 +411,10 @@ final class ELM327BluetoothManager: NSObject {
             bmwResults = []
             note(OBDProfile.cars[profile.car] + " · " + profile.setup)
             enqueue(["ATD", "ATE0", "ATL0", "ATH0", profile.setup, "010C", "010D", "0100", "ATDPN", "0902"])
+            return
+        }
+        if let vin = identifyingVIN {
+            handleIdentity(command,response,vin:vin)
             return
         }
         if restoring {
@@ -466,7 +531,10 @@ final class ELM327BluetoothManager: NSObject {
         case "0902":
             waitingVIN = false
             guard state == .connected else { return }
-            if let vin = OBDReply.vin(response) { garage.identify(vin) }
+            if let vin = OBDReply.vin(response) {
+                garage.identify(vin)
+                if garage.current?.vin == vin { identifyBMW(vin) }
+            }
             applyProfile()
         case "03":
             defer { scanOwner = nil }

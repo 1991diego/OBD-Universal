@@ -19,6 +19,8 @@ struct Car: Identifiable, Codable {
     var fuel: String?
     var engineCode: String?
     var transmission: String?
+    var ddeCode: String?
+    var dde: BMWIdentity? { ddeCode.flatMap { BMWIdentity(code: $0) } }
     var decodedVIN: String?
     var hidden = ""
     var interval = 2.5
@@ -68,6 +70,13 @@ struct Car: Identifiable, Codable {
             message = ""
             return true
         } catch { message = "No se ha podido guardar el garaje."; return false }
+    }
+
+    @discardableResult func rememberDDE(_ identity: BMWIdentity, vin: String) -> Bool {
+        guard var car = current, car.vin == vin, OBDReply.valid(vin) else { return false }
+        if car.ddeCode == identity.code { return true }
+        car.ddeCode = identity.code
+        return save(car)
     }
 
     func identify(_ vin: String) {

@@ -321,3 +321,47 @@ enum DDEReading: Int, CaseIterable {
         }
     }
 }
+
+// BMW address 12, F150 SGBD index or KWP 1A80 VAR/DIAG.
+// https://www.bimmerguide.de/prg-identifikation-tabelle/
+struct BMWIdentity {
+    let code: String
+    let name: String
+    let scale: Int
+    init?(code: String) {
+        let uds = ["0F1F90":"7.01","0F1FA0":"7.41","0F1F70":"7.31","0F1F80":"7.51",
+                   "0F1FE8":"8.32","0F1FF0":"8.02","0F1FF4":"8.12","0F1FF8":"8.02",
+                   "0F2670":"8.03","0F2674":"8.53","0F2678":"8.03","0F267C":"8.53"]
+        self.code = code
+        if let version = uds[code] {
+            name = "DDE " + version
+            scale = version.hasPrefix("7.") ? 7 : (version == "8.32" ? 8 : 0)
+        } else if ["LP.0020","LP.0021","LQ.0020","LQ.0021","LQ.0022"].contains(code) {
+            name = "DDE 6.0 · M47TU2"
+            scale = 6
+        } else { return nil }
+    }
+
+    static func parse(_ raw: String, kwp: Bool) -> BMWIdentity? {
+        var frames = [[UInt8]]()
+        for line in raw.uppercased().split(whereSeparator: { $0.isNewline || $0 == ">" }) {
+            let h = line.filter { !$0.isWhitespace }
+            guard h.hasPrefix("612F1") else { continue }
+            guard h.count <= 19, let bytes = OBDReply.lines(String(h.dropFirst(5))).first else { return nil }
+            frames.append(bytes)
+        }
+        guard let first = frames.first else { return nil }
+        if !kwp {
+            guard frames.count == 1, first.count == 7, first.starts(with: [6,0x62,0xF1,0x50]) else { return nil }
+            return BMWIdentity(code:first.suffix(3).map { String(format:"%02X",$0) }.joined())
+        }
+        guard first.count == 7, first.starts(with:[0x10,0x3C,0x5A,0x80]), frames.count == 11 else { return nil }
+        var body = Array(first.dropFirst(2))
+        for (index,frame) in frames.dropFirst().enumerated() {
+            guard frame.first == UInt8(0x21+index), frame.count == 7 || (index == 9 && frame.count >= 2) else { return nil }
+            body += frame.dropFirst()
+        }
+        guard let variant = String(bytes:body[12...13],encoding:.ascii) else { return nil }
+        return BMWIdentity(code:variant + String(format:".%02X%02X",body[10],body[11]))
+    }
+}
