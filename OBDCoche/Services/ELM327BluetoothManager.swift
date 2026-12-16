@@ -14,7 +14,7 @@ final class ELM327BluetoothManager: NSObject {
             case .scanning: return "Buscando ELM327…"
             case .connecting: return "Conectando…"
             case .configuring: return "Configurando adaptador…"
-            case .connected: return "Conectado"
+            case .connected: return "Centralita conectada"
             case .failed(let reason): return reason
             }
         }
@@ -33,7 +33,26 @@ final class ELM327BluetoothManager: NSObject {
     private var currentCommand: String?
     private var responseBuffer = ""
     private var pollTask: Task<Void, Never>?
-    private var hasConfiguredELM = false
+    private var pendingServices = Set<ObjectIdentifier>()
+    private var pairs: [(CBCharacteristic, CBCharacteristic)] = []
+    private(set) var waitingVIN = false
+    private var validated = false
+    private var phase = ""
+    private var misses = 0
+    private(set) var log = [String]()
+    var title: String { state == .configuring ? phase : state.title }
+    var canConnect: Bool {
+        switch state { case .failed, .idle: return true; default: return false }
+    }
+    private func note(_ text: String) {
+        log.append(text)
+        if log.count > 30 { log.removeFirst() }
+    }
+    private func fail(_ reason: String) {
+        note(reason)
+        disconnect()
+        state = .failed(reason)
+    }
 
     let garage = Garage()
     private(set) var discovery = Set<Int>()
@@ -53,7 +72,7 @@ final class ELM327BluetoothManager: NSObject {
     }
 
     func choose(_ car: Car) {
-        guard state == .connected, garage.active == nil else { return }
+        guard !waitingVIN, state == .connected, garage.active == nil else { return }
         var copy = car
         copy.last = Date()
         if checked.count == 3 { copy.available = available }
@@ -109,12 +128,25 @@ final class ELM327BluetoothManager: NSObject {
     func connect(to peripheral: CBPeripheral) {
         central.stopScan()
         activePeripheral = peripheral
-        hasConfiguredELM = false
+        log.removeAll()
+        note("Conexión BLE iniciada")
+        sequence += 1
+        let token = sequence
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, self.sequence == token, self.state == .connecting else { return }
+            self.fail("El adaptador no ofrece un canal BLE compatible.")
+        }
         state = .connecting
         central.connect(peripheral)
     }
 
     func disconnect() {
+        pendingServices.removeAll()
+        pairs.removeAll()
+        validated = false
+        waitingVIN = false
+        misses = 0
         garage.active = nil
         checked.removeAll()
         discovery.removeAll()
@@ -147,11 +179,12 @@ final class ELM327BluetoothManager: NSObject {
         currentCommand = command
         responseBuffer = ""
         let payload = Data((command + "\r").utf8)
-        let type: CBCharacteristicWriteType = characteristic.properties.contains(.write) ? .withResponse : .withoutResponse
+        let type: CBCharacteristicWriteType = characteristic.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
         peripheral.writeValue(payload, for: characteristic, type: type)
 
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(["0100","0902","03"].contains(command) ? 12 : 3))
+            let seconds = command == "010C" && self?.state == .configuring ? 9 : (command == "03" || command == "0902" ? 5 : 2)
+            try? await Task.sleep(for: .seconds(seconds))
             guard self?.sequence == token, self?.currentCommand == command else { return }
             self?.invalidate(command)
             self?.currentCommand = nil
@@ -160,16 +193,82 @@ final class ELM327BluetoothManager: NSObject {
         }
     }
 
-    private func configureELM() {
+    private func tryPair() {
+        sequence += 1
+        let token = sequence
+        currentCommand = nil
+        commandQueue.removeAll()
+        responseBuffer = ""
+        guard !pairs.isEmpty, let peripheral = activePeripheral else {
+            fail("Bluetooth disponible, pero el ELM327 no responde.")
+            return
+        }
+        let (tx, rx) = pairs.removeFirst()
+        writeCharacteristic = tx
+        notifyCharacteristic = rx
         state = .configuring
-        enqueue(["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0", "0100", "0902"])
+        phase = "Bluetooth conectado · Verificando ELM327…"
+        note("TX " + tx.uuid.uuidString + " · RX " + rx.uuid.uuidString)
+        if rx.isNotifying { enqueue(["ATI"]); return }
+        peripheral.setNotifyValue(true, for: rx)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, self.sequence == token else { return }
+            self.tryPair()
+        }
     }
 
     private func handleReply(_ command: String, _ response: String) {
+        let reply = response.uppercased()
+        let status = ["NO DATA","UNABLE TO CONNECT","CAN ERROR","BUS ERROR","STOPPED","?"].first { reply.contains($0) }
+        let summary = response.isEmpty ? "Sin respuesta" : (status ?? "Respuesta recibida")
+        if state != .connected || command == "0902" || command == "03" || misses > 0 { note(command + " · " + summary) }
+        if command == "ATI" {
+            guard ELMCheck.adapter(response) else { tryPair(); return }
+            validated = true
+            waitingVIN = true
+            phase = "ELM327 detectado · Buscando centralita…"
+            enqueue(["ATD", "ATE0", "ATL0", "ATH0", "ATSP0", "010C", "010D", "0100", "0902"])
+            return
+        }
+        if command.hasPrefix("AT") && response.isEmpty {
+            fail("El ELM327 dejó de responder durante el inicio.")
+            return
+        }
+        let live = OBDCommand(rawValue: command)
+        var metric: LiveMetric?
+        if let live, let bytes = ELMCheck.payload(response, pid: command) {
+            metric = live.metric(from: bytes)
+        }
+        if let metric {
+            metrics[metric.id] = metric
+            misses = 0
+            if state == .configuring {
+                state = .connected
+                note("Centralita confirmada · " + command)
+                startPolling()
+            }
+        } else if live != nil && state == .connected {
+            misses += 1
+            if misses >= 5 && metrics.isEmpty {
+                fail("Sin lecturas válidas. Comprueba el contacto y los parámetros.")
+                return
+            }
+        }
         switch command {
         case "0100", "0120", "0140":
             guard let base = Int(command.suffix(2), radix: 16),
-                  let supported = OBDReply.supported(response, base: base) else { return }
+                  let supported = OBDReply.supported(response, base: base) else {
+                if command == "0100" && state == .configuring {
+                    fail("ELM327 detectado, sin respuesta OBD válida. Comprueba el contacto.")
+                }
+                return
+            }
+            if state == .configuring {
+                state = .connected
+                note("Centralita confirmada · 0100")
+                startPolling()
+            }
             checked.insert(base)
             discovery.formUnion(supported)
             if base < 64 {
@@ -180,11 +279,10 @@ final class ELM327BluetoothManager: NSObject {
                 }
             }
         case "0902":
-            guard state == .configuring else { return }
+            waitingVIN = false
+            guard state == .connected else { return }
             if let vin = OBDReply.vin(response) { garage.identify(vin) }
             applyProfile()
-            state = .connected
-            startPolling()
         case "03":
             defer { scanOwner = nil }
             guard var car = garage.current, car.id == scanOwner, let codes = OBDReply.faults(response) else {
@@ -230,31 +328,13 @@ final class ELM327BluetoothManager: NSObject {
         defer { sendNextCommandIfPossible() }
 
         guard let sentCommand else { return }
-        handleReply(sentCommand, response)
         invalidate(sentCommand)
-        guard let command = OBDCommand(rawValue: sentCommand),
-              let bytes = parsePIDResponse(response, expectedPID: sentCommand) else { return }
-        if let metric = command.metric(from: bytes) { metrics[metric.id] = metric }
+        handleReply(sentCommand, response)
         if let map = metrics["intakePressure"], let baro = metrics["0133"], baro.value > 0 {
             metrics["boost"] = .boost(map.value, baro.value)
         }
     }
 
-    private func parsePIDResponse(_ response: String, expectedPID: String) -> [UInt8]? {
-        let compact = response.uppercased().components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
-        let modePID = "41" + String(expectedPID.dropFirst(2))
-        guard let range = compact.range(of: modePID) else { return nil }
-        let payload = String(compact[range.upperBound...])
-        var bytes: [UInt8] = []
-        var index = payload.startIndex
-        while payload.distance(from: index, to: payload.endIndex) >= 2 {
-            let end = payload.index(index, offsetBy: 2)
-            guard let byte = UInt8(payload[index..<end], radix: 16) else { break }
-            bytes.append(byte)
-            index = end
-        }
-        return bytes
-    }
 }
 
 extension ELM327BluetoothManager: @MainActor CBCentralManagerDelegate {
@@ -295,29 +375,49 @@ extension ELM327BluetoothManager: @MainActor CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard activePeripheral === peripheral else { return }
         guard error == nil else { state = .failed("No se encontraron servicios BLE"); return }
-        peripheral.services?.forEach { peripheral.discoverCharacteristics(nil, for: $0) }
+        let services = (peripheral.services ?? []).filter { !["1800","1801","180A","180F","180D","1812"].contains($0.uuid.uuidString) }
+        pendingServices = Set(services.map { ObjectIdentifier($0) })
+        if services.isEmpty { fail("Sin servicio serie BLE compatible."); return }
+        services.forEach { peripheral.discoverCharacteristics(nil, for: $0) }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard activePeripheral === peripheral else { return }
-        guard error == nil, let characteristics = service.characteristics else { return }
-        for characteristic in characteristics {
-            if characteristic.properties.contains(.notify) || characteristic.properties.contains(.indicate) {
-                notifyCharacteristic = notifyCharacteristic ?? characteristic
-                peripheral.setNotifyValue(true, for: characteristic)
-            }
-            if characteristic.properties.contains(.write) || characteristic.properties.contains(.writeWithoutResponse) {
-                writeCharacteristic = writeCharacteristic ?? characteristic
-            }
+        guard pendingServices.remove(ObjectIdentifier(service)) != nil else { return }
+        let chars = service.characteristics ?? []
+        let tx = chars.filter { $0.properties.contains(.write) || $0.properties.contains(.writeWithoutResponse) }
+        let rx = chars.filter { $0.properties.contains(.notify) || $0.properties.contains(.indicate) }
+        for writer in tx {
+            for reader in rx { pairs.append((writer,reader)) }
         }
-        guard writeCharacteristic != nil, notifyCharacteristic != nil, !hasConfiguredELM else { return }
-        hasConfiguredELM = true
-        configureELM()
+        guard pendingServices.isEmpty else { return }
+        func score(_ pair: (CBCharacteristic,CBCharacteristic)) -> Int {
+            let tx = pair.0.uuid.uuidString, rx = pair.1.uuid.uuidString
+            if tx.hasPrefix("6E400002") && rx.hasPrefix("6E400003") { return 100 }
+            if ["FFF2","FFE2","FF02"].contains(tx) && ["FFF1","FFE1","FF01"].contains(rx) { return 90 }
+            if tx == "FFE1" && rx == "FFE1" { return 85 }
+            return pair.0 === pair.1 ? 2 : 1
+        }
+        pairs.sort { score($0) > score($1) }
+        pairs = Array(pairs.prefix(5))
+        tryPair()
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard activePeripheral === peripheral, characteristic === notifyCharacteristic,
+              !validated, currentCommand == nil else { return }
+        guard error == nil, characteristic.isNotifying else { tryPair(); return }
+        enqueue(["ATI"])
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard activePeripheral === peripheral, characteristic === writeCharacteristic, error != nil else { return }
+        if validated { fail("Error de escritura BLE.") } else { tryPair() }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard activePeripheral === peripheral else { return }
-        guard error == nil, let data = characteristic.value, let text = String(data: data, encoding: .utf8) else { return }
+        guard characteristic === notifyCharacteristic, error == nil, let data = characteristic.value, let text = String(data: data, encoding: .utf8) else { return }
         consumeResponse(text)
     }
 }

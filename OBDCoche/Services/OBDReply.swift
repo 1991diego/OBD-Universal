@@ -86,3 +86,30 @@ enum OBDReply {
         return found ? codes.sorted() : nil
     }
 }
+
+
+enum ELMCheck {
+    static func adapter(_ response: String) -> Bool {
+        guard response.contains(">") else { return false }
+        let id = response.uppercased().replacingOccurrences(of: "ATI", with: "")
+        return ["ELM", "STN", "OBD", "VLINK", "VGATE", "V1.", "V2.", "V3.", "OK"].contains { id.contains($0) }
+    }
+
+    static func payload(_ response: String, pid: String) -> [UInt8]? {
+        let marker = "41" + String(pid.suffix(2))
+        for line in response.uppercased().components(separatedBy: .newlines) {
+            let compact = line.filter { !$0.isWhitespace && $0 != ">" }.replacingOccurrences(of: "SEARCHING...", with: "")
+            guard let range = compact.range(of: marker) else { continue }
+            let prefix = compact[..<range.lowerBound]
+            guard prefix.isEmpty || prefix == pid || ([2,3,5,8,10].contains(prefix.count) && prefix.allSatisfy({ $0.isHexDigit })) else { continue }
+            var tail = compact[range.upperBound...]
+            var bytes = [UInt8]()
+            while tail.count >= 2, let b = UInt8(tail.prefix(2), radix: 16) {
+                bytes.append(b)
+                tail = tail.dropFirst(2)
+            }
+            if !bytes.isEmpty { return bytes }
+        }
+        return nil
+    }
+}
