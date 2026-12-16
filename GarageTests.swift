@@ -38,6 +38,13 @@ import Foundation
         precondition(!mismatch && other.decodedVIN == nil)
         let bad = try VINDecoder.fill(&other, from: JSONSerialization.data(withJSONObject: ["Results":[["VIN":other.vin, "ErrorCode":"5","Model":"Incorrecto"]]]))
         precondition(!bad && other.model.isEmpty)
-        print("Garage tests passed including VIN enrichment")
+        precondition(ELMCheck.adapter("ATI\rELM327 v1.5\r>"))
+        precondition(!ELMCheck.adapter("") && !ELMCheck.adapter("ATI\r?>"))
+        precondition(ELMCheck.payload("010C\rSEARCHING...\r41 0C 1A F8\r>", pid: "010C") == [26,248])
+        precondition(ELMCheck.payload("7E8 03 41 0D 00\r>", pid: "010D") == [0])
+        precondition(ELMCheck.payload("410C0000>", pid: "010C") == [0,0])
+        precondition(ELMCheck.payload("NO DATA>", pid: "010C") == nil)
+        precondition(ELMCheck.payload("410D40>", pid: "010C") == nil)
+        print("Garage tests passed including ELM and PID checks")
     }
 }
