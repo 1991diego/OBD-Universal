@@ -144,3 +144,44 @@ struct OBDProfile {
         return n
     }
 }
+
+
+// Candidate DIDs: OBDb/BMW-1-Series and OBDb/BMW-3-Series, signalsets/v3/default.json.
+// Only single-frame responses from the engine ECU. Never infer support from model alone.
+enum BMWProbe {
+    static func ids(_ car: Int) -> [String] {
+        switch car {
+        case 1: return ["4015","411E","4506","57C3","586F"]
+        case 2: return ["4506","4408"]
+        default: return []
+        }
+    }
+    static func decode(_ did: String, _ raw: String) -> String? {
+        for line in raw.uppercased().split(whereSeparator: { $0.isNewline || $0 == ">" }) {
+            let hex = line.filter { !$0.isWhitespace }
+            guard hex.hasPrefix("612F10"), hex.count >= 15, hex.count <= 19,
+                  hex.count % 2 == 1, hex.allSatisfy({ $0.isHexDigit }),
+                  let n = Int(hex.dropFirst(5).prefix(2), radix: 16), (4...6).contains(n),
+                  hex.count >= 7 + n * 2, hex.dropFirst(7).hasPrefix("62" + did) else { continue }
+            let data = String(hex.dropFirst(13).prefix((n-3)*2))
+            guard let a = Int(data.prefix(2), radix:16), a != 255 else { continue }
+            let word = Int(data.prefix(4), radix:16) ?? 0
+            let value: String
+            switch did {
+            case "4506" where a <= 200: value = "Aceite · \(a) °C"
+            case "4408" where n >= 5 && word <= 2000, "57C3" where n >= 5 && word <= 2000:
+                value = "Aceite · \(Double(word)/10) °C"
+            case "4015" where n >= 5 && word % 256 <= 150:
+                value = "Admisión · \(word % 256) °C"
+            case "411E" where n == 6:
+                guard let c = Int(data.suffix(2), radix:16), c <= 150 else { continue }
+                value = "Refrigerante · \(c) °C"
+            case "586F" where n >= 5 && word <= 12000:
+                value = "Presión aceite · \(Double(word)/1000) bar"
+            default: continue
+            }
+            return value + " · " + data
+        }
+        return nil
+    }
+}

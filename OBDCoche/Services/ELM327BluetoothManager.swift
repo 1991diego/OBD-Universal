@@ -91,7 +91,22 @@ final class ELM327BluetoothManager: NSObject {
         }
     }
 
+    private(set) var testingBMW = false
+    private(set) var bmwResults: [String] = []
+    var bmwCar: Int { profile.car }
+    var canTestBMW: Bool { state == .connected && profile.car != 0 && activeProtocol == OBDProfile.protocols[6] }
+    private let restoreBMW = ["ATSH7DF","ATAR","ATH0","ATCAF1"]
+    func testBMW() {
+        guard canTestBMW, !testingBMW, scanOwner == nil, !waitingVIN else { return }
+        testingBMW = true
+        bmwResults = []
+        let ids = BMWProbe.ids(profile.car).map { "120322" + $0 }
+        commandQueue.removeAll()
+        enqueue(["ATCAF0","ATH1","ATSH6F1","ATCRA612"] + ids + restoreBMW)
+    }
+
     func readCodes() {
+        guard !testingBMW else { return }
         guard state == .connected, let id = garage.active, scanOwner == nil else { return }
         scanOwner = id
         diagnostic = "Leyendo averías…"
@@ -166,6 +181,8 @@ final class ELM327BluetoothManager: NSObject {
         activePeripheral = nil
         metrics.removeAll()
         activeProtocol = ""
+        testingBMW = false
+        bmwResults = []
         state = .idle
     }
 
@@ -235,8 +252,27 @@ final class ELM327BluetoothManager: NSObject {
             let car = prefs.integer(forKey: "obdProfile")
             profile = OBDProfile(car, prefs.integer(forKey: "obdProtocol_\(car)"))
             activeProtocol = ""
+            testingBMW = false
+            bmwResults = []
             note(OBDProfile.cars[profile.car] + " · " + profile.setup)
             enqueue(["ATD", "ATE0", "ATL0", "ATH0", profile.setup, "010C", "010D", "0100", "ATDPN", "0902"])
+            return
+        }
+        if testingBMW && command.hasPrefix("120322") {
+            let id = String(command.suffix(4))
+            let result = BMWProbe.decode(id, response) ?? (status ?? "Sin lectura válida")
+            bmwResults.append(id + " · " + result)
+            return
+        }
+        if testingBMW && command.hasPrefix("AT") {
+            if reply.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ">"))) != "OK" {
+                if response.isEmpty || restoreBMW.contains(command) {
+                    fail("No se pudo confirmar la configuración del ELM327. Vuelve a conectar.")
+                } else {
+                    bmwResults.append("Adaptador incompatible con " + command)
+                    commandQueue = restoreBMW
+                }
+            } else if command == "ATCAF1" { testingBMW = false }
             return
         }
         if command == "ATDPN" {
