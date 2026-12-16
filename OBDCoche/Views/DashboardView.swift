@@ -7,11 +7,34 @@ struct DashboardView: View {
     @State private var devices = false
     @State private var options = false
     @State private var elapsed = 0.0
-    @AppStorage("hiddenChannels") private var hidden = ""
+    @State private var showGarage = false
+    @AppStorage("hiddenChannels") private var globalHidden = ""
+    @AppStorage("demoHidden") private var demoHidden = ""
+    private var hidden: String {
+        if settings.isDemoMode { return demoHidden }
+        return bluetooth.garage.current?.hidden ?? globalHidden
+    }
+    private var selection: Binding<String> {
+        Binding(get: { hidden }, set: { value in
+            if settings.isDemoMode { demoHidden = value }
+            else if var car = bluetooth.garage.current {
+                car.hidden = value
+                bluetooth.garage.save(car)
+            } else { globalHidden = value }
+        })
+    }
+    private var refresh: Binding<Double> {
+        Binding(get: { bluetooth.garage.current?.interval ?? settings.refreshInterval }, set: { value in
+            if var car = bluetooth.garage.current, !settings.isDemoMode {
+                car.interval = value
+                bluetooth.garage.save(car)
+            } else { settings.refreshInterval = value }
+        })
+    }
 
     private var channels: [LiveMetric] {
         let muted = Set(hidden.components(separatedBy: ","))
-        return LiveMetric.channels.filter { !muted.contains($0.id) }
+        return LiveMetric.channels.filter { !muted.contains($0.id) && (settings.isDemoMode || bluetooth.state != .connected || bluetooth.available.contains($0.id)) }
     }
 
     var body: some View {
@@ -32,6 +55,9 @@ struct DashboardView: View {
                                 }
                             }.buttonStyle(.bordered)
                         }
+                    }
+                    if !settings.isDemoMode {
+                        GarageBanner(manager: bluetooth, showing: $showGarage)
                     }
                     Button("Elegir parámetros · \(channels.count) de 22") { options = true }
                     if !settings.isDemoMode {
@@ -55,9 +81,10 @@ struct DashboardView: View {
             .navigationTitle("Mi coche")
             .toolbar { Button("Ajustes") { options = true } }
             .sheet(isPresented: $devices) { AdapterPicker(manager: bluetooth) }
-            .sheet(isPresented: $options) { ChannelPicker(settings: settings, hidden: $hidden) }
-            .onChange(of: hidden, initial: true) { _, _ in bluetooth.selected = Set(channels.map(\.id)) }
-            .onChange(of: settings.refreshInterval, initial: true) { _, v in bluetooth.interval = v }
+            .sheet(isPresented: $options) { ChannelPicker(settings: settings, hidden: selection, refresh: refresh, allowed: settings.isDemoMode || bluetooth.state != .connected ? nil : bluetooth.available) }
+            .sheet(isPresented: $showGarage) { GarageScreen(manager: bluetooth) }
+            .onChange(of: channels, initial: true) { _, _ in bluetooth.selected = Set(channels.map(\.id)) }
+            .onChange(of: refresh.wrappedValue, initial: true) { _, v in bluetooth.interval = v }
             .task(id: settings.isDemoMode) {
                 guard settings.isDemoMode else { return }
                 bluetooth.disconnect()
@@ -75,12 +102,14 @@ private struct ChannelPicker: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var settings: AppSettings
     @Binding var hidden: String
+    @Binding var refresh: Double
+    let allowed: [String]?
     var body: some View {
         NavigationStack {
             Form {
                 Section("Datos") {
                     Toggle("Modo demo", isOn: $settings.isDemoMode)
-                    Picker("Intervalo de consulta", selection: $settings.refreshInterval) {
+                    Picker("Intervalo de consulta", selection: $refresh) {
                         Text("1 s").tag(1.0)
                         Text("2,5 s").tag(2.5)
                         Text("5 s").tag(5.0)
@@ -93,7 +122,7 @@ private struct ChannelPicker: View {
                         hidden = LiveMetric.channels.map(\.id).filter { !["rpm", "speed", "boost"].contains($0) }.joined(separator: ",")
                     }
                     ForEach(LiveMetric.channels) { c in
-                        Toggle(c.title + " · " + c.unit, isOn: Binding(get: {
+                        Toggle(c.title + " · " + c.unit + (allowed?.contains(c.id) == false ? " (no disponible)" : ""), isOn: Binding(get: {
                             !hidden.components(separatedBy: ",").contains(c.id)
                         }, set: { enabled in
                             var ids = Set(hidden.split(separator: ",").map(String.init))
@@ -102,7 +131,7 @@ private struct ChannelPicker: View {
                         }))
                     }
                 }
-                Button("Restablecer ajustes") { hidden = ""; settings.reset() }
+                Button("Restablecer ajustes") { hidden = ""; refresh = 2.5; settings.reset() }
             }.navigationTitle("Ajustes").toolbar { Button("Listo") { dismiss() } }
         }
     }
