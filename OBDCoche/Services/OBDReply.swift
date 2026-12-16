@@ -113,3 +113,34 @@ enum ELMCheck {
         return nil
     }
 }
+
+struct OBDProfile {
+    static let cars = ["Universal", "BMW F20 · 118d 150 CV (2018)", "BMW E91 · 320d 163 CV (2007)"]
+    static let protocols = ["Automático", "1 · SAE J1850 PWM 41,6 kbit/s", "2 · SAE J1850 VPW 10,4 kbit/s",
+        "3 · ISO 9141-2 (5 baudios)", "4 · ISO 14230-4 KWP (5 baudios)", "5 · ISO 14230-4 KWP (inicio rápido)",
+        "6 · CAN 11 bits / 500 kbit/s", "7 · CAN 29 bits / 500 kbit/s",
+        "8 · CAN 11 bits / 250 kbit/s", "9 · CAN 29 bits / 250 kbit/s"]
+    let car: Int
+    let number: Int
+    init(_ profile: Int, _ choice: Int) {
+        car = Self.cars.indices.contains(profile) ? profile : 0
+        number = Self.protocols.indices.contains(choice) ? choice : 0
+    }
+    var setup: String {
+        if number != 0 { return "ATSP" + String(number) }
+        return car == 1 ? "ATSPA6" : "ATSP0"
+    }
+    func order(_ commands: [String]) -> [String] {
+        guard car != 0 else { return commands }
+        let first = car == 1 ? ["010C","010D","010B","0133","0123","0110","0105","015C"]
+                             : ["010C","0105","0110","010B","0133","010D","0123"]
+        return first.filter { commands.contains($0) } + commands.filter { !first.contains($0) }
+    }
+    static func detected(_ response: String) -> Int? {
+        var value = response.uppercased().replacingOccurrences(of: "ATDPN", with: "")
+            .filter { !$0.isWhitespace && $0 != ">" }
+        if value.first == "A" { value.removeFirst() }
+        guard value.count == 1, let n = Int(value), (1...9).contains(n) else { return nil }
+        return n
+    }
+}

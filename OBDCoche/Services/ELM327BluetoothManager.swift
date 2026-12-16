@@ -36,6 +36,8 @@ final class ELM327BluetoothManager: NSObject {
     private var pendingServices = Set<ObjectIdentifier>()
     private var pairs: [(CBCharacteristic, CBCharacteristic)] = []
     private(set) var waitingVIN = false
+    private var profile = OBDProfile(0, 0)
+    private(set) var activeProtocol = ""
     private var validated = false
     private var phase = ""
     private var misses = 0
@@ -163,6 +165,7 @@ final class ELM327BluetoothManager: NSObject {
         if let activePeripheral { central.cancelPeripheralConnection(activePeripheral) }
         activePeripheral = nil
         metrics.removeAll()
+        activeProtocol = ""
         state = .idle
     }
 
@@ -228,7 +231,28 @@ final class ELM327BluetoothManager: NSObject {
             validated = true
             waitingVIN = true
             phase = "ELM327 detectado · Buscando centralita…"
-            enqueue(["ATD", "ATE0", "ATL0", "ATH0", "ATSP0", "010C", "010D", "0100", "0902"])
+            let prefs = UserDefaults.standard
+            let car = prefs.integer(forKey: "obdProfile")
+            profile = OBDProfile(car, prefs.integer(forKey: "obdProtocol_\(car)"))
+            activeProtocol = ""
+            note(OBDProfile.cars[profile.car] + " · " + profile.setup)
+            enqueue(["ATD", "ATE0", "ATL0", "ATH0", profile.setup, "010C", "010D", "0100", "ATDPN", "0902"])
+            return
+        }
+        if command == "ATDPN" {
+            if let n = OBDProfile.detected(response) {
+                if profile.number != 0 && profile.number != n {
+                    fail("El adaptador usa otro protocolo. Prueba Automático.")
+                    return
+                }
+                activeProtocol = OBDProfile.protocols[n]
+                note(activeProtocol)
+            } else { activeProtocol = "Sin confirmar" }
+            return
+        }
+        if command.hasPrefix("ATSP") && !reply.contains("OK") {
+            if command == "ATSPA6" { commandQueue.insert("ATSP0", at: 0) }
+            else { fail("El ELM327 no confirmó el protocolo. Revisa Ajustes.") }
             return
         }
         if command.hasPrefix("AT") && response.isEmpty {
@@ -305,7 +329,7 @@ final class ELM327BluetoothManager: NSObject {
                         self.canRead(command) && (self.selected.contains(command.metricID) ||
                         (self.selected.contains("boost") && (command == .baro || command == .intakePressure)))
                     }
-                    self.enqueue(queries.map(\.rawValue))
+                    self.enqueue(self.profile.order(queries.map(\.rawValue)))
                 }
                 try? await Task.sleep(for: .seconds(max(1, self.interval)))
             }
