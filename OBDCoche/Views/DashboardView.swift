@@ -1,4 +1,6 @@
 import SwiftUI
+import Combine
+import UIKit
 import CoreBluetooth
 
 struct DashboardView: View {
@@ -191,6 +193,9 @@ private struct ChannelPicker: View {
                         ForEach(ReadingMode.allCases,id:\.self) { Text($0.rawValue).tag($0) }
                     }.pickerStyle(.segmented)
                     Text(readingMode == .eco ? "Reduce las consultas para ahorrar batería." : (readingMode == .fast ? "Lecturas más frecuentes según la velocidad del adaptador. Puede consumir más batería." : "Prioriza RPM, velocidad y turbo con menos consultas a los sensores lentos.")).font(.footnote).foregroundStyle(.secondary)
+                }
+                Section {
+                    NavigationLink("Comparar consumo de batería") { BatteryLab(manager:manager) }
                 }
                 ProtocolOptions(manager: manager)
                 BMWReadings(manager: manager)
@@ -491,5 +496,137 @@ private struct DDEPanel: View {
             }
             if !manager.ddeNotice.isEmpty { Text(manager.ddeNotice).font(.footnote) }
         }
+    }
+}
+
+
+private struct BatteryLab: View {
+    let manager: ELM327BluetoothManager
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("batteryHistory39") private var data = Data()
+    @State private var minutes = 20
+    @State private var running = false
+    @State private var task: Task<Void,Never>?
+    @State private var previous = ReadingMode.balanced
+    @State private var wasAwake = false
+    @State private var wasMonitoring = false
+    @State private var lowPower = false
+    @State private var startLevel = 0
+    @State private var endTime = Date()
+    @State private var samples = [BatterySample]()
+    @State private var message = ""
+    private var history: [BatteryComparison] {
+        (try? JSONDecoder().decode([BatteryComparison].self,from:data)) ?? []
+    }
+    private var ready: Bool {
+        manager.state == .connected && !manager.waitingVIN && !manager.testingBMW &&
+        !manager.dieselLive && !manager.selected.isEmpty && phase == .active
+    }
+    private var level: Int? {
+        let d = UIDevice.current
+        guard d.batteryState == .unplugged, (0...1).contains(d.batteryLevel) else { return nil }
+        return Int((d.batteryLevel * 100).rounded())
+    }
+    private func finish(_ reason: String) {
+        guard running else { return }
+        running = false
+        task?.cancel()
+        task = nil
+        manager.readingMode = previous
+        UIApplication.shared.isIdleTimerDisabled = wasAwake
+        UIDevice.current.isBatteryMonitoringEnabled = wasMonitoring
+        message = reason
+    }
+    private func begin() {
+        guard ready, !running else { return }
+        previous = manager.readingMode
+        wasAwake = UIApplication.shared.isIdleTimerDisabled
+        wasMonitoring = UIDevice.current.isBatteryMonitoringEnabled
+        lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        running = true
+        samples = []
+        message = ""
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        guard level != nil else { finish("Desconecta el cargador y comprueba que iOS indique la carga."); return }
+        UIApplication.shared.isIdleTimerDisabled = true
+        let modes = ReadingMode.allCases
+        let offset = ((history.first.flatMap { $0.samples.first }.flatMap { sample in modes.firstIndex { $0.rawValue == sample.mode } } ?? -1) + 1) % modes.count
+        task = Task { @MainActor in
+            for index in modes.indices {
+                guard !Task.isCancelled, running else { return }
+                let mode = modes[(index+offset) % modes.count]
+                guard let initial = level else { finish("Batería no disponible."); return }
+                startLevel = initial
+                manager.readingMode = mode
+                let start = ProcessInfo.processInfo.systemUptime
+                let duration = Double(minutes*60)
+                endTime = Date().addingTimeInterval(duration)
+                do { try await Task.sleep(for:.seconds(duration)) } catch { return }
+                guard !Task.isCancelled, running else { return }
+                let actual = ProcessInfo.processInfo.systemUptime - start
+                guard ready, actual < duration + 5, let final = level,
+                      let sample = BatterySample(mode:mode,start:initial,end:final,seconds:actual) else {
+                    finish("Prueba interrumpida. No se guardó una comparación incompleta.")
+                    return
+                }
+                samples.append(sample)
+            }
+            let result = BatteryComparison(id:UUID(),date:Date(),minutes:minutes,samples:samples)
+            guard let encoded = try? JSONEncoder().encode(Array(([result] + history).prefix(10))) else {
+                finish("No se pudo guardar la prueba."); return
+            }
+            data = encoded
+            finish("Prueba guardada. Se ha restaurado el modo anterior.")
+        }
+    }
+    private func results(_ rows: [BatterySample]) -> some View {
+        ForEach(rows) { sample in
+            VStack(alignment:.leading,spacing:4) {
+                LabeledContent(sample.mode,value:"\(sample.start)% → \(sample.end)%")
+                Text(sample.drop == 0 ? "Sin cambio detectable" : String(format:"%d puntos · ≈ %.1f puntos/h",sample.drop,sample.hourly))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+    var body: some View {
+        List {
+            Section("Comparación automática") {
+                Text("Mide la descarga total del iPhone durante las lecturas OBD. Mantén el mismo brillo y evita usar otras apps. La pantalla se mantendrá encendida.").font(.footnote)
+                Picker("Minutos por modo",selection:$minutes) {
+                    ForEach([10,20,30,60],id:\.self) { Text("\($0)").tag($0) }
+                }.disabled(running)
+                if running {
+                    LabeledContent("Fase \(samples.count+1) de 3", value:manager.readingMode.rawValue)
+                    LabeledContent("Carga inicial",value:"\(startLevel)%")
+                    LabeledContent("Tiempo restante de fase") { Text(endTime,style:.timer).monospacedDigit() }
+                    ForEach(["rpm","speed","boost"],id:\.self) { key in
+                        if let m = manager.metrics[key] {
+                            LabeledContent(m.title,value:String(format:"%.2f",m.value) + " " + m.unit)
+                        }
+                    }
+                    results(samples)
+                    Button("Cancelar prueba",role:.destructive) { finish("Prueba cancelada.") }
+                } else {
+                    Button("Iniciar prueba · \(minutes*3) min") { begin() }.disabled(!ready)
+                    if !ready { Text("Conecta el coche y selecciona indicadores reales para iniciar.").font(.caption) }
+                }
+                if !message.isEmpty { Text(message).font(.footnote) }
+                Text("Permanece aquí sin cargar el teléfono. La estimación por hora es aproximada. Si los resultados son muy parecidos, repite con fases más largas.").font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(history) { run in
+                Section(run.date.formatted(date:.abbreviated,time:.shortened) + " · \(run.minutes) min/modo") {
+                    results(run.samples)
+                }
+            }
+        }
+        .navigationTitle("Batería")
+        .onChange(of:ready) { _, ok in if !ok { finish("Se interrumpió la conexión o la app dejó de estar activa.") } }
+        .onReceive(NotificationCenter.default.publisher(for:UIDevice.batteryStateDidChangeNotification)) { _ in
+            if running && level == nil { finish("Prueba cancelada al cambiar la alimentación.") }
+        }
+        .onReceive(NotificationCenter.default.publisher(for:.NSProcessInfoPowerStateDidChange)) { _ in
+            if running && ProcessInfo.processInfo.isLowPowerModeEnabled != lowPower { finish("Cambió el modo de bajo consumo de iOS.") }
+        }
+        .onDisappear { finish("Prueba cancelada.") }
     }
 }
