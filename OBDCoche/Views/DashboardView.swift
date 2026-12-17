@@ -7,6 +7,9 @@ struct DashboardView: View {
     @State private var diesel = false
     @State private var devices = false
     @State private var options = false
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("appearance38") private var appearance = "Sistema"
+    @AppStorage("readingMode38") private var readingMode = ReadingMode.balanced
     @State private var elapsed = 0.0
     @State private var showGarage = false
     @AppStorage("hiddenChannels") private var globalHidden = ""
@@ -35,23 +38,18 @@ struct DashboardView: View {
 
     private var channels: [LiveMetric] {
         let muted = Set(hidden.components(separatedBy: ","))
-        return LiveMetric.channels.filter { !muted.contains($0.id) && (settings.isDemoMode || bluetooth.state != .connected || bluetooth.available.contains($0.id)) }
+        let available: Set<String>? = settings.isDemoMode || bluetooth.state != .connected ? nil : Set(bluetooth.available)
+        return LiveMetric.channels.filter { !muted.contains($0.id) && available?.contains($0.id) != false }
     }
 
     @Environment(\.verticalSizeClass) private var vertical
     @State private var expanded = false
     private var wide: Bool { vertical == .compact }
     private var instruments: some View {
-                    let data = settings.isDemoMode ? LiveMetric.simulation(elapsed) : bluetooth.metrics
+                    let data = settings.isDemoMode ? LiveMetric.simulation(elapsed) : nil
                     return LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: wide ? 4 : 2), spacing: 12) {
                         ForEach(channels) { item in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(item.title).font(.subheadline).lineLimit(2).frame(minHeight: wide ? 32 : 40, alignment: .topLeading)
-                                Text(data[item.id]?.value.formatted(.number.precision(.fractionLength(item.unit == "bar" ? 2 : ["rpm", "km/h", "s", "%"].contains(item.unit) ? 0 : 1))) ?? "—")
-                                    .font(.system(size: wide || expanded ? 38 : 28, weight: .bold, design: .rounded)).monospacedDigit().minimumScaleFactor(0.6).lineLimit(1)
-                                Text(item.unit).font(.caption).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(wide ? 10 : 16)
-                                .background(.background, in: RoundedRectangle(cornerRadius: 16))
+                            InstrumentCard(title:item.title, unit:item.unit, value:data == nil ? bluetooth.metrics[item.id]?.value : data?[item.id]?.value, wide:wide, expanded:expanded).equatable()
                         }
                     }
     }
@@ -105,7 +103,13 @@ struct DashboardView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Pantalla completa", systemImage: "arrow.up.left.and.arrow.down.right") { expanded = true }.labelStyle(.iconOnly)
                 }
-                ToolbarItem(placement: .topBarTrailing) { Button("Ajustes") { options = true } }
+                if !expanded {
+                    ToolbarItem(placement: .bottomBar) {
+                        Button { options = true } label: {
+                            Label("Ajustes",systemImage:"gearshape").labelStyle(.titleAndIcon)
+                        }
+                    }
+                }
             }
             .modifier(AutomaticVIN(manager: bluetooth, demo: settings.isDemoMode))
             .sheet(isPresented: $devices) { AdapterPicker(manager: bluetooth) }
@@ -113,16 +117,43 @@ struct DashboardView: View {
             .sheet(isPresented: $showGarage) { GarageScreen(manager: bluetooth) }
             .onChange(of: channels, initial: true) { _, _ in bluetooth.selected = Set(channels.map(\.id)) }
             .onChange(of: refresh.wrappedValue, initial: true) { _, v in bluetooth.interval = v }
-            .task(id: settings.isDemoMode) {
-                guard settings.isDemoMode else { return }
-                bluetooth.disconnect()
-                elapsed = 0
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                    elapsed += 0.5
-                }
+        }
+        .preferredColorScheme(appearance == "Claro" ? .light : (appearance == "Oscuro" ? .dark : nil))
+        .onChange(of: readingMode,initial:true) { _, value in bluetooth.readingMode = value }
+        .onChange(of: phase,initial:true) { _, value in
+            bluetooth.setBackground(value == .background)
+            if value == .active && devices && bluetooth.canConnect { bluetooth.scan() }
+        }
+        .onChange(of: settings.isDemoMode,initial:true) { _, demo in
+            if demo { bluetooth.disconnect(); elapsed = 0 }
+        }
+        .task(id: settings.isDemoMode && phase == .active && !options ? readingMode.rawValue : "") {
+            guard settings.isDemoMode, phase == .active, !options else { return }
+            let step = readingMode.demoStep
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(step)) } catch { return }
+                elapsed += step
             }
         }
+    }
+}
+
+private struct InstrumentCard: View, Equatable {
+    let title: String
+    let unit: String
+    let value: Double?
+    let wide: Bool
+    let expanded: Bool
+    var body: some View {
+        let digits = unit == "bar" ? 2 : (["rpm","km/h","s","%"].contains(unit) ? 0 : 1)
+        VStack(alignment:.leading,spacing:6) {
+            Text(title).font(.subheadline).lineLimit(2).frame(minHeight:wide ? 32 : 40,alignment:.topLeading)
+            Text(value?.formatted(.number.precision(.fractionLength(digits))) ?? "—")
+                .font(.system(size:wide || expanded ? 38 : 28,weight:.bold,design:.rounded))
+                .monospacedDigit().minimumScaleFactor(0.6).lineLimit(1)
+            Text(unit).font(.caption).foregroundStyle(.secondary)
+        }.frame(maxWidth:.infinity,alignment:.leading).padding(wide ? 10 : 16)
+            .background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:18))
     }
 }
 
@@ -132,6 +163,8 @@ private struct ChannelPicker: View {
     @Bindable var settings: AppSettings
     @Binding var hidden: String
     @Binding var refresh: Double
+    @AppStorage("appearance38") private var appearance = "Sistema"
+    @AppStorage("readingMode38") private var readingMode = ReadingMode.balanced
     @AppStorage("screenMode") private var mode = "auto"
     @AppStorage("stayOn") private var stayOn = false
     @AppStorage("vinPermission") private var permission = "ask"
@@ -147,6 +180,17 @@ private struct ChannelPicker: View {
                         Text(manager.log.isEmpty ? "Sin intentos en esta sesión" : manager.log.joined(separator: "\n"))
                             .font(.caption.monospaced()).textSelection(.enabled)
                     }
+                }
+                Section("Apariencia") {
+                    Picker("Apariencia", selection:$appearance) {
+                        ForEach(["Sistema","Claro","Oscuro"],id:\.self) { Text($0).tag($0) }
+                    }.pickerStyle(.segmented)
+                }
+                Section("Rendimiento y batería") {
+                    Picker("Modo",selection:$readingMode) {
+                        ForEach(ReadingMode.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented)
+                    Text(readingMode == .eco ? "Reduce las consultas para ahorrar batería." : (readingMode == .fast ? "Lecturas más frecuentes según la velocidad del adaptador. Puede consumir más batería." : "Prioriza RPM, velocidad y turbo con menos consultas a los sensores lentos.")).font(.footnote).foregroundStyle(.secondary)
                 }
                 ProtocolOptions(manager: manager)
                 BMWReadings(manager: manager)
@@ -168,7 +212,7 @@ private struct ChannelPicker: View {
                 }
                 Section("Datos") {
                     Toggle("Modo demo", isOn: $settings.isDemoMode)
-                    Picker("Intervalo de consulta", selection: $refresh) {
+                    Picker("Intervalo base de otros sensores", selection: $refresh) {
                         Text("1 s").tag(1.0)
                         Text("2,5 s").tag(2.5)
                         Text("5 s").tag(5.0)
@@ -190,9 +234,9 @@ private struct ChannelPicker: View {
                         }))
                     }
                 }
-                Button("Restablecer ajustes") { hidden = ""; refresh = 2.5; mode = "auto"; stayOn = false; permission = "ask"; for id in OBDProfile.cars.indices { UserDefaults.standard.removeObject(forKey: "obdProtocol_\(id)") }; UserDefaults.standard.removeObject(forKey: "obdProfile"); settings.reset() }
+                Button("Restablecer ajustes") { appearance = "Sistema"; readingMode = .balanced; hidden = ""; refresh = 2.5; mode = "auto"; stayOn = false; permission = "ask"; for id in OBDProfile.cars.indices { UserDefaults.standard.removeObject(forKey: "obdProtocol_\(id)") }; UserDefaults.standard.removeObject(forKey: "obdProfile"); settings.reset() }
             }.navigationTitle("Ajustes").toolbar { Button("Listo") { dismiss() } }
-        }
+        }.preferredColorScheme(appearance == "Claro" ? .light : (appearance == "Oscuro" ? .dark : nil))
     }
 }
 
