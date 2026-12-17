@@ -63,6 +63,13 @@ import Foundation
         for bad in ["612F1037F2231","612F10562440803","618F1056244080384","612F1056257C30384","NO DATA"] {
             precondition(BMWProbe.decode("4408",bad) == nil)
         }
+        precondition(DieselPID.exhaust.decode("7E8 10 0B 41 78 07 05 78 05\r7E8 21 78 05 78 00 00 00 00").count == 3)
+        precondition(DieselPID.exhaust.decode("7E8 10 0B 41 78 07 05 78 05\r7E8 22 78 05 78 00 00 00 00").isEmpty)
+        precondition(DieselPID.egrPair.decode("41690300FF00000000").count == 2)
+        precondition(DieselPID.pedalE.decode("414AFF") == ["Pedal E · 100.00 %"])
+        precondition(DieselPID.nox.decode("418303FFFF000A00000000") == ["Sensor 1 · Sin dato válido","Sensor 2 · 10 ppm"])
+        precondition(DieselPID.oxygen.decode("418C3000000000000000002000400000000000") == ["Sonda 1 · 1.00 λ","Sonda 2 · 2.00 λ"])
+        precondition(DieselPID.regen.decode("418B1F003A00000000").last == "Activación normalizada · 22.75 %")
         precondition(DieselPID.regen.decode("418B7303FF003C012C").first == "En curso · activa")
         precondition(DieselPID.pressure.decode("417A01FFF600000000") == ["Diferencial · -1.00 mbar"])
         precondition(DieselPID.temp.decode("417C010578000000000000") == ["Entrada · 100.00 °C"])
