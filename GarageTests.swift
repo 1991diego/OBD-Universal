@@ -130,11 +130,11 @@ import Foundation
         precondition(plan.next(["010C"],now:1,mode:normal,base:2.5)?.1 == 6)
         plan.record("010C",at:6,failed:false)
         precondition(plan.next(["010C"],now:6,mode:normal,base:2.5)?.1 == 6.2)
-        let sample = BatterySample(mode:.balanced,start:82,end:80,seconds:1200)!
-        precondition(sample.hourly == 6 && sample.drop == 2)
+        let batterySample = BatterySample(mode:.balanced,start:82,end:80,seconds:1200)!
+        precondition(batterySample.hourly == 6 && batterySample.drop == 2)
         precondition(BatterySample(mode:.fast,start:80,end:81,seconds:600) == nil)
         precondition(BatterySample(mode:.eco,start:80,end:80,seconds:0) == nil)
-        let run = BatteryComparison(id:UUID(),date:Date(),minutes:20,samples:[sample])
+        let run = BatteryComparison(id:UUID(),date:Date(),minutes:20,samples:[batterySample])
         let stored = try JSONEncoder().encode([run])
         let restored = try JSONDecoder().decode([BatteryComparison].self,from:stored)
         precondition(restored.first?.samples.first?.hourly == 6)
