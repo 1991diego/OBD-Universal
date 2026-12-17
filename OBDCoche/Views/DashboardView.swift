@@ -398,11 +398,40 @@ private struct DieselButton: View {
     let manager: ELM327BluetoothManager
     @Binding var presented: Bool
     var body: some View {
-        if manager.state == .connected && manager.bmwCar != 0 {
+        if manager.state == .connected {
             Button("Diésel en directo", systemImage: "gauge.with.dots.needle.67percent") { presented = true }
                 .disabled(manager.waitingVIN || manager.testingBMW)
                 .sheet(isPresented: $presented) { DieselPanel(manager: manager) }
         }
+    }
+}
+
+private struct FilterStatus: View {
+    let manager: ELM327BluetoothManager
+    var body: some View {
+        Section("Filtro de partículas") {
+            if let active = manager.regeneration {
+                Label(manager.dieselValues[.regen]?.first ?? "DPF", systemImage: active ? "flame.fill" : "leaf.fill")
+                    .foregroundStyle(active ? Color.orange : Color.green)
+                    .font(.headline)
+            } else {
+                Text(manager.issues[.regen] ?? "Esperando estado del DPF…")
+            }
+            if let value = manager.trigger {
+                Gauge(value: value, in: 0...100) {
+                    Text("Activación normalizada")
+                } currentValueLabel: {
+                    Text(String(format: "%.2f %%",value))
+                }.tint(.orange)
+                Text("Indicador de activación de la regeneración. La masa de hollín se mide aparte.").font(.caption)
+            }
+            if !manager.notice.isEmpty {
+                Text(manager.notice).bold().foregroundStyle(.orange)
+            }
+            Text("Avisos de inicio y fin mientras este panel está en directo.").font(.caption)
+            Button("Volver a probar sensores") { manager.retryDiesel() }
+        }
+        .sensoryFeedback(.success, trigger: manager.notice) { _, value in !value.isEmpty }
     }
 }
 
@@ -412,10 +441,11 @@ private struct DieselPanel: View {
     var body: some View {
         NavigationStack {
             List {
-                DDEPanel(manager: manager)
+                if manager.bmwCar != 0 { DDEPanel(manager: manager) }
                 if !manager.testingBMW {
+                FilterStatus(manager: manager)
                 Section(OBDProfile.cars[manager.bmwCar]) {
-                    ForEach(["rpm","boost","0123"], id: \.self) { key in
+                    ForEach(["rpm","boost","intakePressure","0133","0123","0149"], id: \.self) { key in
                         if let m = manager.metrics[key] {
                             LabeledContent(m.title, value: String(format: "%.2f",m.value) + " " + m.unit)
                         }
@@ -424,8 +454,8 @@ private struct DieselPanel: View {
                 }
                 ForEach(DieselPID.allCases, id: \.self) { pid in
                     Section(pid.title + " · " + pid.rawValue) {
-                        if !manager.discovery.contains(pid.number) {
-                            Text("PID no anunciado por la centralita").foregroundStyle(.secondary)
+                        if let reason = manager.issues[pid] {
+                            Text(reason).foregroundStyle(.secondary)
                         } else if let rows = manager.dieselValues[pid], let date = manager.dieselTime[pid] {
                             if rows.isEmpty { Text("Sin lectura válida") }
                             ForEach(rows, id: \.self) { row in Text(row).monospacedDigit() }
