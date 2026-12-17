@@ -112,6 +112,25 @@ import Foundation
         let reload = Garage(file:file)
         precondition(reload.cars.first { $0.vin == v }?.dde?.scale == 8)
         precondition(reload.cars.first { $0.vin == "VSS12345678901234" }?.dde == nil)
+        let normal = ReadingMode.balanced
+        precondition(ReadingMode.eco.period("010C",base:2.5) > normal.period("010C",base:2.5))
+        precondition(ReadingMode.fast.period("010C",base:2.5) < normal.period("010C",base:2.5))
+        precondition(normal.period("12042C1000D3",base:2.5) == 30)
+        precondition(normal.period("2244BD",base:2.5) == 30)
+        precondition(normal.period("225570",base:2.5) == 1)
+        var plan = ReadingSchedule()
+        precondition(plan.next([],now:0,mode:normal,base:2.5) == nil)
+        let active = ["010C","010C","010D","0133"]
+        precondition(plan.next(active,now:0,mode:normal,base:2.5)?.0 == "010C")
+        plan.record("010C",at:0,failed:false)
+        precondition(plan.next(active,now:0.5,mode:normal,base:2.5)?.0 == "010D")
+        plan.record("010D",at:0.5,failed:false)
+        precondition(plan.next(active,now:1,mode:normal,base:2.5)?.0 == "0133")
+        plan.record("010C",at:1,failed:true)
+        precondition(plan.next(["010C"],now:1,mode:normal,base:2.5)?.1 == 6)
+        plan.record("010C",at:6,failed:false)
+        precondition(plan.next(["010C"],now:6,mode:normal,base:2.5)?.1 == 6.2)
+        print("Scheduler tests passed")
         print("Garage tests passed including ELM and PID checks")
     }
 }
