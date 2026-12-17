@@ -414,3 +414,27 @@ struct ReadingSchedule {
         return best
     }
 }
+
+struct BatterySample: Codable, Identifiable {
+    let mode: String
+    let start: Int
+    let end: Int
+    let seconds: Double
+    var id: String { mode }
+    var drop: Int { start - end }
+    var hourly: Double { Double(drop) * 3600 / seconds }
+    init?(mode: ReadingMode, start: Int, end: Int, seconds: Double) {
+        guard seconds.isFinite, seconds > 0, (0...100).contains(start), (0...start).contains(end) else { return nil }
+        self.mode = mode.rawValue
+        self.start = start
+        self.end = end
+        self.seconds = seconds
+    }
+}
+
+struct BatteryComparison: Codable, Identifiable {
+    let id: UUID
+    let date: Date
+    let minutes: Int
+    let samples: [BatterySample]
+}
