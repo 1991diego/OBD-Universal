@@ -32,7 +32,13 @@ final class ELM327BluetoothManager: NSObject {
     private var commandQueue: [String] = []
     private var currentCommand: String?
     private var responseBuffer = ""
-    private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var schedule = ReadingSchedule()
+    @ObservationIgnored private var paused = false
+    @ObservationIgnored private var timeoutTask: Task<Void,Never>?
+    @ObservationIgnored private var scanTask: Task<Void,Never>?
+    var readingMode = ReadingMode.balanced { didSet { if readingMode != oldValue { startPolling() } } }
+    @ObservationIgnored private var connectionStart: Double?
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
     private var pendingServices = Set<ObjectIdentifier>()
     private var pairs: [(CBCharacteristic, CBCharacteristic)] = []
     private(set) var waitingVIN = false
@@ -207,10 +213,12 @@ final class ELM327BluetoothManager: NSObject {
             }
             if commandQueue.isEmpty {
                 if profile.car == 2 || flow { ddeNotice = "" }
-                commandQueue = ddeCycle
+                schedule = ReadingSchedule()
             }
         } else if let field = DDEReading.allCases.first(where: { $0.request(profile.car,extended: extended) == command }) {
-            ddeRaw[field] = field.decode(response,car: profile.car)
+            let value = field.decode(response,car: profile.car)
+            if ddeRaw[field] != value { ddeRaw[field] = value }
+            if value == nil { schedule.retry[command] = max(5,schedule.retry[command] ?? 0) }
             ddeDates[field] = Date()
         }
     }
@@ -241,7 +249,8 @@ final class ELM327BluetoothManager: NSObject {
         dieselTime.removeAll()
         guard !waitingVIN, !testingBMW else { return }
         commandQueue.removeAll { $0.hasPrefix("01") && !["0160","0180","01A0"].contains($0) }
-        if dieselLive { enqueue(dieselQueries) }
+        schedule = ReadingSchedule()
+        startPolling()
     }
     private var dieselQueries: [String] {
         let extra = DieselPID.allCases.filter { discovery.contains($0.number) }.map(\.rawValue)
@@ -258,13 +267,26 @@ final class ELM327BluetoothManager: NSObject {
         sendNextCommandIfPossible()
     }
 
-    var interval = 2.5
-    var selected = Set(LiveMetric.channels.map(\.id))
+    var interval = 2.5 { didSet { if interval != oldValue { startPolling() } } }
+    var selected = Set(LiveMetric.channels.map(\.id)) { didSet { if selected != oldValue { startPolling() } } }
     private(set) var names: [UUID: String] = [:]
     private(set) var signal: [UUID: Int] = [:]
     private var sequence = 0
 
+    func setBackground(_ background: Bool) {
+        guard background != paused else { return }
+        paused = background
+        if background {
+            pollTask?.cancel()
+            stopSearch()
+        } else {
+            schedule = ReadingSchedule()
+            sendNextCommandIfPossible()
+        }
+    }
+
     func stopSearch() {
+        scanTask?.cancel()
         central.stopScan()
         if state == .scanning { state = .idle }
     }
@@ -275,6 +297,8 @@ final class ELM327BluetoothManager: NSObject {
     }
 
     func scan() {
+        guard !paused else { return }
+        scanTask?.cancel()
         guard central.state == .poweredOn else {
             state = .failed("Activa el Bluetooth del iPhone")
             return
@@ -283,13 +307,18 @@ final class ELM327BluetoothManager: NSObject {
         names.removeAll()
         signal.removeAll()
         state = .scanning
+        scanTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            if self?.state == .scanning { self?.stopSearch() }
+        }
         central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
     }
 
     func connect(to peripheral: CBPeripheral) {
-        central.stopScan()
+        stopSearch()
         activePeripheral = peripheral
         log.removeAll()
+        connectionStart = ProcessInfo.processInfo.systemUptime
         note("Conexión BLE iniciada")
         sequence += 1
         let token = sequence
@@ -326,6 +355,8 @@ final class ELM327BluetoothManager: NSObject {
         scanOwner = nil
         stopSearch()
         pollTask?.cancel()
+        timeoutTask?.cancel()
+        schedule = ReadingSchedule()
         sequence += 1
         writeCharacteristic = nil
         notifyCharacteristic = nil
@@ -347,7 +378,9 @@ final class ELM327BluetoothManager: NSObject {
     }
 
     private func sendNextCommandIfPossible() {
-        guard currentCommand == nil, !commandQueue.isEmpty, let peripheral = activePeripheral, let characteristic = writeCharacteristic else { return }
+        guard !paused, currentCommand == nil else { return }
+        if commandQueue.isEmpty { startPolling(); return }
+        guard let peripheral = activePeripheral, let characteristic = writeCharacteristic else { return }
         let command = commandQueue.removeFirst()
         sequence += 1
         let token = sequence
@@ -357,10 +390,12 @@ final class ELM327BluetoothManager: NSObject {
         let type: CBCharacteristicWriteType = characteristic.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
         peripheral.writeValue(payload, for: characteristic, type: type)
 
-        Task { @MainActor [weak self] in
+        timeoutTask?.cancel()
+        timeoutTask = Task { @MainActor [weak self] in
             let seconds = command == "010C" && self?.state == .configuring ? 9 : (command == "03" || command == "0902" || command == "1A80" ? 5 : 2)
-            try? await Task.sleep(for: .seconds(seconds))
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
             guard self?.sequence == token, self?.currentCommand == command else { return }
+            self?.schedule.record(command,at:ProcessInfo.processInfo.systemUptime,failed:true)
             self?.invalidate(command)
             self?.currentCommand = nil
             self?.handleReply(command, "")
@@ -470,7 +505,9 @@ final class ELM327BluetoothManager: NSObject {
         }
         if let pid = DieselPID(rawValue: command) {
             if dieselLive {
-                dieselValues[pid] = pid.decode(response)
+                let values = pid.decode(response)
+                if dieselValues[pid] != values { dieselValues[pid] = values }
+                if values.isEmpty { schedule.retry[command] = max(5,schedule.retry[command] ?? 0) }
                 dieselTime[pid] = Date()
             }
             return
@@ -481,7 +518,11 @@ final class ELM327BluetoothManager: NSObject {
             metric = live.metric(from: bytes)
         }
         if let metric {
-            metrics[metric.id] = metric
+            if let start = connectionStart {
+                note(String(format:"Primera lectura · %.2f s",ProcessInfo.processInfo.systemUptime - start))
+                connectionStart = nil
+            }
+            if metrics[metric.id]?.value != metric.value { metrics[metric.id] = metric }
             misses = 0
             if state == .configuring {
                 state = .connected
@@ -489,6 +530,7 @@ final class ELM327BluetoothManager: NSObject {
                 startPolling()
             }
         } else if live != nil && state == .connected {
+            invalidate(command)
             misses += 1
             if misses >= 5 && metrics.isEmpty {
                 fail("Sin lecturas válidas. Comprueba el contacto y los parámetros.")
@@ -550,19 +592,26 @@ final class ELM327BluetoothManager: NSObject {
 
     private func startPolling() {
         pollTask?.cancel()
+        guard !paused, state == .connected, commandQueue.isEmpty, currentCommand == nil,
+              !waitingVIN, !testingBMW || ddeLive else { return }
+        let queries: [String]
+        if ddeLive { queries = ddeCycle }
+        else if dieselLive { queries = dieselQueries }
+        else {
+            queries = profile.order(OBDCommand.allCases.filter { command in
+                canRead(command) && (selected.contains(command.metricID) ||
+                    (selected.contains("boost") && (command == .baro || command == .intakePressure)))
+            }.map(\.rawValue))
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let (command,due) = schedule.next(queries,now:now,mode:readingMode,base:interval) else { return }
         pollTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            while !Task.isCancelled, self.state == .connected {
-                if self.commandQueue.isEmpty && self.currentCommand == nil {
-                    let queries = OBDCommand.allCases.filter { command in
-                        self.canRead(command) && (self.selected.contains(command.metricID) ||
-                        (self.selected.contains("boost") && (command == .baro || command == .intakePressure)))
-                    }
-                    if self.ddeLive { self.enqueue(self.ddeCycle) }
-                    else if !self.testingBMW { self.enqueue(self.dieselLive ? self.dieselQueries : self.profile.order(queries.map(\.rawValue))) }
-                }
-                try? await Task.sleep(for: .seconds(max(1, self.interval)))
+            if due > now {
+                do { try await Task.sleep(for: .seconds(due-now)) } catch { return }
             }
+            guard !Task.isCancelled, let self, !self.paused, self.state == .connected,
+                  self.commandQueue.isEmpty, self.currentCommand == nil else { return }
+            self.enqueue([command])
         }
     }
 
@@ -577,15 +626,19 @@ final class ELM327BluetoothManager: NSObject {
         guard responseBuffer.contains(">") else { return }
         let response = responseBuffer
         responseBuffer = ""
+        timeoutTask?.cancel()
         let sentCommand = currentCommand
         currentCommand = nil
         defer { sendNextCommandIfPossible() }
 
         guard let sentCommand else { return }
-        invalidate(sentCommand)
+        let upper = response.uppercased()
+        let failed = upper.contains("7F22") || upper.contains("7F 22") || upper.contains("NO DATA") || upper.contains("ERROR") || upper.contains("STOPPED") || upper.contains("UNABLE") || upper.contains("?")
+        schedule.record(sentCommand,at:ProcessInfo.processInfo.systemUptime,failed:failed)
         handleReply(sentCommand, response)
-        if let map = metrics["intakePressure"], let baro = metrics["0133"], baro.value > 0 {
-            metrics["boost"] = .boost(map.value, baro.value)
+        if (sentCommand == "010B" || sentCommand == "0133"), let map = metrics["intakePressure"], let baro = metrics["0133"], baro.value > 0 {
+            let boost = LiveMetric.boost(map.value, baro.value)
+            if metrics["boost"]?.value != boost.value { metrics["boost"] = boost }
         }
     }
 

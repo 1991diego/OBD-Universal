@@ -365,3 +365,52 @@ struct BMWIdentity {
         return BMWIdentity(code:variant + String(format:".%02X%02X",body[10],body[11]))
     }
 }
+
+
+enum ReadingMode: String, CaseIterable {
+    case eco = "Eco", balanced = "Equilibrado", fast = "Rendimiento"
+    var demoStep: Double { self == .eco ? 1 : (self == .fast ? 0.25 : 0.5) }
+    func period(_ cmd: String, base: Double) -> Double {
+        let factor = self == .eco ? 2.5 : (self == .fast ? 0.5 : 1)
+        let seconds: Double
+        switch cmd {
+        case "010C": seconds = 0.2
+        case "010B","010D","0170","0171","0174": seconds = 0.3
+        case "0133","012F","0146": seconds = 15
+        case "0105","010F","015C","017C": seconds = 3
+        case "018B": seconds = 5
+        case "017A","016D","015D","01A2","0192": seconds = 1
+        default:
+            if cmd.hasPrefix("22") || cmd.hasPrefix("120322") || cmd.hasPrefix("12042C10") {
+                switch String(cmd.suffix(4)) {
+                case "44BE","44BD","00D4","00D3": seconds = 30
+                case "44BF","00D1": seconds = 10
+                default: seconds = 1
+                }
+            } else { seconds = base }
+        }
+        return max(0.1, seconds * factor)
+    }
+}
+
+// One outstanding request. Old deadlines take precedence even with a slow adapter.
+struct ReadingSchedule {
+    private var initial: [String:Double] = [:]
+    var last: [String:Double] = [:]
+    var retry: [String:Double] = [:]
+    mutating func record(_ cmd: String, at now: Double, failed: Bool) {
+        last[cmd] = now
+        if failed { retry[cmd] = min(60, (retry[cmd] ?? 2.5) * 2) }
+        else { retry[cmd] = nil }
+    }
+    mutating func next(_ commands: [String], now: Double, mode: ReadingMode, base: Double) -> (String,Double)? {
+        var best: (String,Double)?
+        for command in commands {
+            let period = max(mode.period(command,base:base),retry[command] ?? 0)
+            if initial[command] == nil { initial[command] = now }
+            let due = last[command].map { $0 + period } ?? initial[command] ?? now
+            if best == nil || due < best!.1 { best = (command,due) }
+        }
+        return best
+    }
+}
