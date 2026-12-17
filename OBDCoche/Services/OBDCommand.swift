@@ -70,7 +70,7 @@ enum OBDCommand: String, CaseIterable {
         case .intakeTemperature:
             return LiveMetric(id: metricID, title: "Admisión", value: a - 40, unit: "°C", symbol: "wind", tintName: "cyan")
         case .intakePressure:
-            return LiveMetric(id: metricID, title: "Presión admisión", value: a, unit: "kPa", symbol: "arrow.up.right", tintName: "teal")
+            return LiveMetric(id: metricID, title: "Admisión absoluta", value: a, unit: "kPa", symbol: "arrow.up.right", tintName: "teal")
         case .fuelLevel:
             return LiveMetric(id: metricID, title: "Combustible", value: a * 100 / 255, unit: "%", symbol: "fuelpump", tintName: "yellow")
         case .controlModuleVoltage:
@@ -81,7 +81,7 @@ enum OBDCommand: String, CaseIterable {
 
 extension LiveMetric {
     static func boost(_ map: Double, _ baro: Double) -> LiveMetric {
-        LiveMetric(id: "boost", title: "Turbo estimado", value: (map - baro) / 100, unit: "bar", symbol: "wind", tintName: "orange")
+        LiveMetric(id: "boost", title: "Turbo relativo", value: (map - baro) / 100, unit: "bar", symbol: "wind", tintName: "orange")
     }
 
     static let channels = [boost(100, 100)] + OBDCommand.allCases.compactMap { $0.metric(from: [0, 0]) }

@@ -243,18 +243,37 @@ final class ELM327BluetoothManager: NSObject {
     private(set) var dieselLive = false
     private(set) var dieselValues: [DieselPID:[String]] = [:]
     private(set) var dieselTime: [DieselPID:Date] = [:]
+    private(set) var issues: [DieselPID:String] = [:]
+    private(set) var trigger: Double?
+    private(set) var regeneration: Bool?
+    private(set) var notice = ""
+    private var lastRegen: Bool?
+    private var pressureDates: [String:Double] = [:]
+    private var probed = Set<DieselPID>()
+    func retryDiesel() {
+        guard dieselLive, !testingBMW else { return }
+        probed.removeAll()
+        schedule = ReadingSchedule()
+        startPolling()
+    }
     func setDiesel(_ on: Bool) {
         dieselLive = on && state == .connected && !waitingVIN && !testingBMW
         dieselValues.removeAll()
         dieselTime.removeAll()
+        issues.removeAll()
+        probed.removeAll()
+        trigger = nil
+        regeneration = nil
+        lastRegen = nil
+        notice = ""
         guard !waitingVIN, !testingBMW else { return }
         commandQueue.removeAll { $0.hasPrefix("01") && !["0160","0180","01A0"].contains($0) }
         schedule = ReadingSchedule()
         startPolling()
     }
     private var dieselQueries: [String] {
-        let extra = DieselPID.allCases.filter { discovery.contains($0.number) }.map(\.rawValue)
-        let basic = [OBDCommand.engineRPM,.intakePressure,.baro,.rail].filter { canRead($0) }.map(\.rawValue)
+        let extra = DieselPID.allCases.filter { discovery.contains($0.number) || !probed.contains($0) }.map(\.rawValue)
+        let basic = [OBDCommand.engineRPM,.intakePressure,.baro,.rail,.pedal].filter { canRead($0) }.map(\.rawValue)
         return extra + basic
     }
 
@@ -349,7 +368,14 @@ final class ELM327BluetoothManager: NSObject {
         dieselLive = false
         dieselValues.removeAll()
         dieselTime.removeAll()
+        issues.removeAll()
+        probed.removeAll()
+        trigger = nil
+        regeneration = nil
+        lastRegen = nil
+        notice = ""
         checked.removeAll()
+        pressureDates.removeAll()
         discovery.removeAll()
         diagnostic = ""
         scanOwner = nil
@@ -392,7 +418,7 @@ final class ELM327BluetoothManager: NSObject {
 
         timeoutTask?.cancel()
         timeoutTask = Task { @MainActor [weak self] in
-            let seconds = command == "010C" && self?.state == .configuring ? 9 : (command == "03" || command == "0902" || command == "1A80" ? 5 : 2)
+            let seconds = command == "0100" && self?.state == .configuring ? 9 : (command == "03" || command == "0902" || command == "1A80" ? 5 : 2)
             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
             guard self?.sequence == token, self?.currentCommand == command else { return }
             self?.schedule.record(command,at:ProcessInfo.processInfo.systemUptime,failed:true)
@@ -432,6 +458,9 @@ final class ELM327BluetoothManager: NSObject {
         let reply = response.uppercased()
         let status = ["NO DATA","UNABLE TO CONNECT","CAN ERROR","BUS ERROR","STOPPED","?"].first { reply.contains($0) }
         let summary = response.isEmpty ? "Sin respuesta" : (status ?? "Respuesta recibida")
+        if command == "0100", let start = connectionStart {
+            note(String(format:"Consulta 0100 · %.2f s desde BLE",ProcessInfo.processInfo.systemUptime - start))
+        }
         if state != .connected || command == "0902" || command == "03" || misses > 0 { note(command + " · " + summary) }
         if command == "ATI" {
             guard ELMCheck.adapter(response) else { tryPair(); return }
@@ -445,7 +474,7 @@ final class ELM327BluetoothManager: NSObject {
             testingBMW = false
             bmwResults = []
             note(OBDProfile.cars[profile.car] + " · " + profile.setup)
-            enqueue(["ATD", "ATE0", "ATL0", "ATH0", profile.setup, "010C", "010D", "0100", "ATDPN", "0902"])
+            enqueue(["ATD", "ATE0", "ATL0", "ATH0", profile.setup, "0100", "010C", "010D", "ATDPN", "0105", "0902"])
             return
         }
         if let vin = identifyingVIN {
@@ -484,6 +513,10 @@ final class ELM327BluetoothManager: NSObject {
             return
         }
         if command == "ATDPN" {
+            if state == .configuring {
+                fail("ELM327 detectado, sin respuesta OBD válida. Comprueba el contacto.")
+                return
+            }
             if let n = OBDProfile.detected(response) {
                 if profile.number != 0 && profile.number != n {
                     fail("El adaptador usa otro protocolo. Prueba Automático.")
@@ -506,6 +539,24 @@ final class ELM327BluetoothManager: NSObject {
         if let pid = DieselPID(rawValue: command) {
             if dieselLive {
                 let values = pid.decode(response)
+                probed.insert(pid)
+                if !values.isEmpty { discovery.insert(pid.number) }
+                issues[pid] = values.isEmpty ? (response.isEmpty ? "Sin respuesta" : status ?? "Trama incompleta o sin campos válidos") : nil
+                if pid == .regen {
+                    trigger = nil
+                    regeneration = nil
+                    if let row = OBDReply.lines(response).first(where: { $0.count == 9 && $0.starts(with: [65,139]) }) {
+                        if row[2] & 16 != 0 { trigger = Double(row[4])*100/255 }
+                        if row[2] & 1 != 0 {
+                            let active = row[3] & 1 != 0
+                            if let previous = lastRegen, previous != active {
+                                notice = (active ? "Regeneración iniciada · " : "Regeneración terminada · ") + Date().formatted(date: .omitted, time: .standard)
+                            }
+                            lastRegen = active
+                            regeneration = active
+                        }
+                    }
+                }
                 if dieselValues[pid] != values { dieselValues[pid] = values }
                 if values.isEmpty { schedule.retry[command] = max(5,schedule.retry[command] ?? 0) }
                 dieselTime[pid] = Date()
@@ -523,6 +574,7 @@ final class ELM327BluetoothManager: NSObject {
                 connectionStart = nil
             }
             if metrics[metric.id]?.value != metric.value { metrics[metric.id] = metric }
+            if command == "010B" || command == "0133" { pressureDates[command] = ProcessInfo.processInfo.systemUptime }
             misses = 0
             if state == .configuring {
                 state = .connected
@@ -542,7 +594,7 @@ final class ELM327BluetoothManager: NSObject {
             guard let base = Int(command.suffix(2), radix: 16),
                   let supported = OBDReply.supported(response, base: base) else {
                 if command == "0100" && state == .configuring {
-                    fail("ELM327 detectado, sin respuesta OBD válida. Comprueba el contacto.")
+                    phase = "Probando RPM y velocidad…"
                 }
                 return
             }
@@ -565,7 +617,7 @@ final class ELM327BluetoothManager: NSObject {
             discovery.formUnion(supported)
             if base < 64 {
                 if supported.contains(base + 32) {
-                    commandQueue.insert(base == 0 ? "0120" : "0140", at: 0)
+                    commandQueue.insert(base == 0 ? "0120" : "0140", at: commandQueue.firstIndex(of: "0902") ?? commandQueue.count)
                 } else {
                     checked.formUnion(base == 0 ? [32,64] : [64])
                 }
@@ -618,7 +670,7 @@ final class ELM327BluetoothManager: NSObject {
     private func invalidate(_ raw: String) {
         guard let command = OBDCommand(rawValue: raw) else { return }
         metrics[command.metricID] = nil
-        if command == .baro || command == .intakePressure { metrics["boost"] = nil }
+        if command == .baro || command == .intakePressure { pressureDates[raw] = nil; metrics["boost"] = nil }
     }
 
     private func consumeResponse(_ text: String) {
@@ -637,6 +689,10 @@ final class ELM327BluetoothManager: NSObject {
         schedule.record(sentCommand,at:ProcessInfo.processInfo.systemUptime,failed:failed)
         handleReply(sentCommand, response)
         if (sentCommand == "010B" || sentCommand == "0133"), let map = metrics["intakePressure"], let baro = metrics["0133"], baro.value > 0 {
+            guard let a = pressureDates["010B"], let b = pressureDates["0133"], abs(a-b) <= 10 else {
+                metrics["boost"] = nil
+                return
+            }
             let boost = LiveMetric.boost(map.value, baro.value)
             if metrics["boost"]?.value != boost.value { metrics["boost"] = boost }
         }

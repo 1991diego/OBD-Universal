@@ -4,8 +4,40 @@ enum OBDReply {
     static func lines(_ raw: String) -> [[UInt8]] {
         var result = [[UInt8]]()
         var expected = 0
+        var frames: [String: (length: Int, next: Int, data: [UInt8])] = [:]
         for line in raw.uppercased().split(whereSeparator: { $0 == "\r" || $0 == "\n" || $0 == ">" || $0 == "\r\n" }) {
             var s = line.filter { !$0.isWhitespace }.replacingOccurrences(of: "SEARCHING...", with: "")
+            // ISO-TP with 11-bit response headers. Keep each ECU separate.
+            if s.hasPrefix("7E"), s.count >= 5, s.count % 2 == 1,
+               let id = Int(s.prefix(3), radix: 16), (0x7E8...0x7EF).contains(id) {
+                let key = String(s.prefix(3))
+                s.removeFirst(3)
+                var packet = [UInt8]()
+                while !s.isEmpty {
+                    guard let n = UInt8(s.prefix(2), radix:16) else { return [] }
+                    packet.append(n)
+                    s.removeFirst(2)
+                }
+                let pci = Int(packet[0])
+                switch pci >> 4 {
+                case 0:
+                    guard pci > 0, packet.count > pci else { continue }
+                    result.append(Array(packet.dropFirst().prefix(pci)))
+                case 1:
+                    guard packet.count >= 3 else { continue }
+                    frames[key] = ((pci & 15)*256 + Int(packet[1]), 1, Array(packet.dropFirst(2)))
+                case 2:
+                    guard var f = frames[key], f.next == (pci & 15) else { frames[key] = nil; continue }
+                    f.data += packet.dropFirst()
+                    f.next = (f.next + 1) % 16
+                    if f.data.count >= f.length {
+                        result.append(Array(f.data.prefix(f.length)))
+                        frames[key] = nil
+                    } else { frames[key] = f }
+                default: break
+                }
+                continue
+            }
             if let colon = s.firstIndex(of: ":") {
                 guard let n = Int(s[..<colon], radix: 16) else { continue }
                 if n == 0 { expected = 0 }
@@ -188,11 +220,18 @@ enum BMWProbe {
 
 // SAE J1979 Mode 01. Require complete payloads and check each support mask.
 enum DieselPID: String, CaseIterable {
-    case turbo = "0170", geometry = "0171", speed = "0174", regen = "018B", pressure = "017A", temp = "017C"
+    case regen = "018B", pressure = "017A", exhaust = "0178", temp = "017C"
+    case turbo = "0170", egrPair = "0169", pedalE = "014A", oxygen = "018C", nox = "0183"
+    case geometry = "0171", speed = "0174"
     case rail = "016D", fuel = "01A2", timing = "015D", balance = "0192"
     var number: Int { Int(rawValue.suffix(2), radix: 16)! }
     var title: String {
         switch self {
+        case .exhaust: return "Escape · banco 1"
+        case .egrPair: return "EGR A"
+        case .pedalE: return "Acelerador"
+        case .oxygen: return "Lambda · banco 1"
+        case .nox: return "NOx · banco 1"
         case .geometry: return "Geometría variable"
         case .speed: return "Velocidad del turbo"
         case .turbo: return "Turbo · presión absoluta"
@@ -208,6 +247,10 @@ enum DieselPID: String, CaseIterable {
     func decode(_ raw: String) -> [String] {
         let size: Int
         switch self {
+        case .exhaust, .nox: size = 9
+        case .oxygen: size = 17
+        case .egrPair: size = 7
+        case .pedalE: size = 1
         case .geometry: size = 6
         case .speed: size = 5
         case .turbo: size = 10
@@ -226,6 +269,23 @@ enum DieselPID: String, CaseIterable {
                 }
             }
             switch self {
+            case .exhaust:
+                for i in 0..<4 where word(1+2*i) != 65535 {
+                    add(1 << i, "Sensor \(i+1)", Double(word(1+2*i))/10-40, "°C")
+                }
+            case .egrPair:
+                add(1,"Solicitada",Double(b[1])*100/255,"%")
+                add(2,"Real",Double(b[2])*100/255,"%")
+            case .pedalE: add(0,"Pedal E",Double(b[0])*100/255,"%")
+            case .oxygen:
+                for i in 0..<2 where word(9+2*i) != 65535 {
+                    add(16 << i, "Sonda \(i+1)", Double(word(9+2*i))/8192, "λ")
+                }
+            case .nox:
+                for i in 0..<2 where b[0] & (1 << i) != 0 {
+                    let ppm = word(1+2*i)
+                    lines.append("Sensor \(i+1) · " + (ppm == 65535 ? "Sin dato válido" : "\(ppm) ppm"))
+                }
             case .geometry:
                 add(1,"Solicitada",Double(b[1])*100/255,"%")
                 add(2,"Medida",Double(b[2])*100/255,"%")
@@ -240,6 +300,8 @@ enum DieselPID: String, CaseIterable {
                     if b[1] & 1 != 0 && b[0] & 2 != 0 { status += b[1] & 2 == 0 ? " · pasiva" : " · activa" }
                     lines.append(status)
                 }
+                if b[0] & 4 != 0 { lines.append(b[1] & 4 != 0 ? "NOx · regenerando" : "NOx · sin regeneración") }
+                if b[0] & 8 != 0 { lines.append(b[1] & 8 != 0 ? "NOx · desulfurando" : "NOx · sin desulfuración") }
                 add(16,"Activación normalizada",Double(b[2])*100/255,"%")
                 if b[0] & 32 != 0 { lines.append("Intervalo medio · \(word(3)) min") }
                 if b[0] & 64 != 0 { lines.append("Distancia media · \(word(5)) km") }
@@ -378,8 +440,8 @@ enum ReadingMode: String, CaseIterable {
         case "010B","010D","0170","0171","0174": seconds = 0.3
         case "0133","012F","0146": seconds = 15
         case "0105","010F","015C","017C": seconds = 3
-        case "018B": seconds = 5
-        case "017A","016D","015D","01A2","0192": seconds = 1
+        case "018B","0183","018C": seconds = 5
+        case "0178","0169","014A","017A","016D","015D","01A2","0192": seconds = 1
         default:
             if cmd.hasPrefix("22") || cmd.hasPrefix("120322") || cmd.hasPrefix("12042C10") {
                 switch String(cmd.suffix(4)) {
